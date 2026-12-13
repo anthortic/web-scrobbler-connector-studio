@@ -218,6 +218,24 @@ export async function openPullRequest(params: {
   }
 
   const pr = (await res.json()) as { html_url: string; number: number };
+
+  // Best-effort: apply required web-scrobbler labels (succeeds for maintainers; silently ignored on 403 for external fork PRs)
+  try {
+    await fetch(
+      `${API_BASE}/repos/${UPSTREAM_OWNER}/${UPSTREAM_REPO}/issues/${pr.number}/labels`,
+      {
+        method: 'POST',
+        headers: {
+          ...buildHeaders(params.token),
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ labels: ['minor-change', 'new-connector'] }),
+      }
+    );
+  } catch {
+    // External contributors do not have label permissions on upstream
+  }
+
   return {
     prUrl: pr.html_url,
     prNumber: pr.number,

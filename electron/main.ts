@@ -30,9 +30,11 @@ import {
   detectDefaultBranch,
   getGitDiff,
   getRepoStatus,
+  popDraftStashForBranch,
   pushBranchToFork,
   runGit,
   stageAndCommitConnector,
+  stashDraftForBranch,
 } from './services/gitService';
 import {
   ensureUserFork,
@@ -352,9 +354,13 @@ function registerIpcHandlers(): void {
     let activeBranch = status.currentBranch;
     let switchedBranch = false;
 
-    if (activeBranch !== work.branchName && status.isClean) {
+    if (activeBranch !== work.branchName) {
       try {
+        if (!status.isClean && activeBranch) {
+          await stashDraftForBranch(repoDir, activeBranch);
+        }
         await runGit(['checkout', work.branchName], repoDir);
+        await popDraftStashForBranch(repoDir, work.branchName);
         activeBranch = work.branchName;
         switchedBranch = true;
       } catch {

@@ -20,15 +20,78 @@ export async function formatConnectorFiles(repoDir: string, files: string[]): Pr
     shell: process.platform === 'win32',
     maxBuffer: 10 * 1024 * 1024,
   };
+  const localPrettierBin = path.join(
+    repoDir,
+    'node_modules',
+    '.bin',
+    process.platform === 'win32' ? 'prettier.cmd' : 'prettier'
+  );
+  const hasLocalPrettier = await pathExists(localPrettierBin);
+
+  // Use local repo Prettier when installed, else fall back to npx --yes prettier (still reads repo .prettierrc)
   try {
-    await execFileAsync('npx', ['--no-install', 'prettier', '--write', ...files], opts);
-  } catch {
-    // Ignore if node_modules / prettier not installed yet
+    if (hasLocalPrettier) {
+      await execFileAsync('npx', ['--no-install', 'prettier', '--write', ...files], opts);
+    } else {
+      await execFileAsync('npx', ['--yes', 'prettier', '--write', ...files], opts);
+    }
+  } catch (err: unknown) {
+    const e = err as { stderr?: string; message?: string };
+    throw new Error(`Prettier formatting failed: ${e.stderr || e.message || String(err)}`);
   }
+
   try {
     await execFileAsync('npx', ['--no-install', 'eslint', '--fix', ...files], opts);
   } catch {
-    // Non-fatal; Husky pre-commit will still report any unfixable ESLint errors
+    // Non-fatal if eslint isn't installed or reports remaining warnings
+  }
+}
+
+export async function stashDraftForBranch(repoDir: string, branchName: string): Promise<boolean> {
+  const status = await getRepoStatus(repoDir);
+  if (status.isClean) return false;
+  const tag = `ws-studio-draft:${branchName}`;
+  await runGit(['stash', 'push', '-u', '-m', tag], repoDir);
+  return true;
+}
+
+export async function popDraftStashForBranch(repoDir: string, branchName: string): Promise<boolean> {
+  const tag = `ws-studio-draft:${branchName}`;
+  try {
+    const { stdout } = await runGit(['stash', 'list'], repoDir);
+    const lines = stdout ? stdout.split('\n') : [];
+    const matchLine = lines.find((line) => line.includes(tag));
+    if (!matchLine) return false;
+    const refMatch = matchLine.match(/^(stash@\{\d+\})/);
+    if (!refMatch?.[1]) return false;
+    await runGit(['stash', 'pop', refMatch[1]], repoDir);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function verifyAddedConnectorsExist(repoDir: string): Promise<void> {
+  const { stdout: diffText } = await runGit(['diff', '--', 'src/core/connectors.ts'], repoDir);
+  const jsLineRe = /^\+[^+].*\bjs:\s*['"]([^'"]+)['"]/;
+  const missing: string[] = [];
+
+  for (const line of diffText.split('\n')) {
+    const m = line.match(jsLineRe);
+    if (!m?.[1]) continue;
+    const jsEntry = m[1];
+    const tsFile = jsEntry.replace(/\.js$/, '.ts');
+    const fullTsPath = path.join(repoDir, 'src/connectors', tsFile);
+    if (!(await pathExists(fullTsPath))) {
+      missing.push(`${jsEntry} (expected src/connectors/${tsFile})`);
+    }
+  }
+
+  if (missing.length > 0) {
+    throw new Error(
+      `Aborting commit — src/core/connectors.ts references missing connector file(s): ${missing.join(', ')}. ` +
+        `Remove the stray entry from src/core/connectors.ts before committing.`
+    );
   }
 }
 
@@ -214,11 +277,21 @@ export async function createOrCheckoutFeatureBranch(
   repoDir: string,
   branchName: string
 ): Promise<void> {
+  const status = await getRepoStatus(repoDir);
+
+  // Isolate uncommitted drafts on the current branch so they never leak into another PR branch
+  if (status.currentBranch && status.currentBranch !== branchName && !status.isClean) {
+    await stashDraftForBranch(repoDir, status.currentBranch);
+  }
+
   const defaultBranch = await detectDefaultBranch(repoDir);
   const { stdout: existingBranches } = await runGit(['branch', '--list', branchName], repoDir);
 
   if (existingBranches.trim()) {
-    await runGit(['checkout', branchName], repoDir);
+    if (status.currentBranch !== branchName) {
+      await runGit(['checkout', branchName], repoDir);
+      await popDraftStashForBranch(repoDir, branchName);
+    }
     return;
   }
 
@@ -241,6 +314,7 @@ export async function stageAndCommitConnector(params: {
   connectorRelPath: string;
   commitMessage: string;
 }): Promise<string> {
+  await verifyAddedConnectorsExist(params.repoDir);
   await formatConnectorFiles(params.repoDir, [
     params.connectorRelPath,
     'src/core/connectors.ts',
