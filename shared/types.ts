@@ -1,0 +1,202 @@
+export type AnalysisMode = 'local-first' | 'local-only' | 'gemini-only';
+
+export interface AppSettings {
+  repoDir: string;
+  githubToken: string;
+  geminiApiKey: string;
+  geminiModel: string;
+  firefoxBinaryPath: string;
+  analysisMode?: AnalysisMode;
+}
+
+export interface LocalDomAnalysis {
+  strategy: 'platform-fingerprint' | 'mediasession-oracle' | 'semantic-heuristic' | 'none';
+  platformName?: string;
+  confidence: number;
+  reasons: string[];
+  playerSelector?: string;
+  artistSelector?: string;
+  trackSelector?: string;
+  artistTrackSelector?: string;
+  albumSelector?: string;
+  trackArtSelector?: string;
+  pauseButtonSelector?: string;
+  playButtonSelector?: string;
+  currentTimeSelector?: string;
+  durationSelector?: string;
+  playingStateSelector?: string;
+  hasActiveAudioElement: boolean;
+  sampleArtist?: string;
+  sampleTrack?: string;
+}
+
+export interface RepoStatus {
+  exists: boolean;
+  isClean: boolean;
+  currentBranch: string;
+  defaultBranch: string;
+  upstreamUrl: string | null;
+  originUrl: string | null;
+  forkOwner: string | null;
+  dirtyFiles: string[];
+}
+
+export interface ConnectorIssue {
+  id: number;
+  number: number;
+  title: string;
+  body: string;
+  htmlUrl: string;
+  createdAt: string;
+  updatedAt: string;
+  labels: string[];
+  extractedUrl: string | null;
+  userLogin: string;
+}
+
+export interface MediaElementInfo {
+  tag: 'audio' | 'video';
+  paused: boolean;
+  ended: boolean;
+  currentTime: number;
+  duration: number | null;
+  src: string;
+  id: string;
+  className: string;
+}
+
+export interface DomCaptureResult {
+  url: string;
+  title: string;
+  capturedAt: string;
+  mediaSession: {
+    playbackState: string | null;
+    title: string | null;
+    artist: string | null;
+    album: string | null;
+    artworkUrls: string[];
+  } | null;
+  mediaElements: MediaElementInfo[];
+  sanitizedHtml: string;
+  htmlByteLength: number;
+  localAnalysis?: LocalDomAnalysis;
+}
+
+export interface LiveSelectorTestResult {
+  url: string;
+  playerFound: boolean;
+  artist: string | null;
+  track: string | null;
+  album: string | null;
+  trackArt: string | null;
+  isPlaying: boolean | null;
+  currentTime: string | null;
+  duration: string | null;
+  warnings: string[];
+}
+
+export interface GeneratedConnectorPayload {
+  siteSlug: string;
+  label: string;
+  id: string;
+  matches: string[];
+  connectorCode: string;
+  connectorsTsEntry: string;
+  detectedSelectorsSummary: string;
+  notes: string;
+  source?: 'local' | 'gemini';
+  confidence?: number;
+}
+
+export interface AppliedConnectorResult {
+  branchName: string;
+  connectorRelPath: string;
+  connectorAbsPath: string;
+  connectorCode: string;
+  connectorsTsDiff: string;
+  generated: GeneratedConnectorPayload;
+}
+
+export interface IssueWorkState {
+  issueNumber: number;
+  issueTitle: string;
+  siteSlug: string;
+  label: string;
+  branchName: string;
+  connectorRelPath: string;
+  status: 'drafted' | 'committed' | 'pr_opened';
+  commitSha?: string;
+  prUrl?: string;
+  prNumber?: number;
+}
+
+export interface BuildLogEvent {
+  stream: 'stdout' | 'stderr' | 'system';
+  text: string;
+  timestamp: string;
+}
+
+export interface BuildAndTestResult {
+  success: boolean;
+  buildOutputDir: string | null;
+  webExtLaunched: boolean;
+  manualInstructions?: string;
+  error?: string;
+}
+
+export interface CreatePrInput {
+  issueNumber: number;
+  branchName: string;
+  title: string;
+  body: string;
+}
+
+export interface CreatePrResult {
+  prUrl: string;
+  prNumber: number;
+  headRef: string;
+  baseRef: string;
+}
+
+export interface StudioApi {
+  getSettings: () => Promise<AppSettings>;
+  saveSettings: (settings: AppSettings) => Promise<AppSettings>;
+  pickDirectory: () => Promise<string | null>;
+  pickFile: () => Promise<string | null>;
+  openExternal: (url: string) => Promise<void>;
+
+  getRepoStatus: () => Promise<RepoStatus>;
+  syncRepo: (autoCreateFork?: boolean) => Promise<{ status: RepoStatus; log: string[] }>;
+  getIssueWorkStates: () => Promise<Record<number, IssueWorkState>>;
+
+  fetchConnectorIssues: () => Promise<ConnectorIssue[]>;
+
+  captureWebviewDom: (webContentsId: number) => Promise<DomCaptureResult>;
+  testSelectorsLive: (params: {
+    webContentsId: number;
+    connectorCode: string;
+  }) => Promise<LiveSelectorTestResult>;
+  generateAndApplyConnector: (params: {
+    issue: ConnectorIssue;
+    capture: DomCaptureResult;
+    forceGemini?: boolean;
+  }) => Promise<AppliedConnectorResult>;
+  saveConnectorEdits: (params: {
+    connectorRelPath: string;
+    connectorCode: string;
+  }) => Promise<{ connectorsTsDiff: string; fullDiff: string }>;
+  getCurrentDiff: () => Promise<string>;
+
+  buildAndTestFirefox: (targetUrl: string) => Promise<BuildAndTestResult>;
+  stopBuildProcess: () => Promise<void>;
+  onBuildLog: (callback: (event: BuildLogEvent) => void) => () => void;
+
+  commitConfirmedFix: (params: {
+    issue: ConnectorIssue;
+    siteSlug: string;
+    label: string;
+    branchName: string;
+    connectorRelPath: string;
+  }) => Promise<IssueWorkState>;
+  createPullRequest: (input: CreatePrInput) => Promise<CreatePrResult>;
+}

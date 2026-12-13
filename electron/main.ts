@@ -1,0 +1,354 @@
+import { app, BrowserWindow, dialog, ipcMain, session, shell } from 'electron';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import type {
+  AppSettings,
+  BuildLogEvent,
+  ConnectorIssue,
+  CreatePrInput,
+  DomCaptureResult,
+} from '../shared/types';
+import { buildAndLaunchFirefox, stopActiveProcess } from './services/buildRunnerService';
+import { writeConnectorFiles } from './services/connectorWriterService';
+import { captureWebviewDom, testConnectorSelectorsInWebview } from './services/domCaptureService';
+import { generateConnectorWithGemini } from './services/geminiService';
+import {
+  LOCAL_CONFIDENCE_THRESHOLD,
+  tryGenerateConnectorLocally,
+} from './services/localAnalyzerService';
+import {
+  cloneOrSyncRepo,
+  createOrCheckoutFeatureBranch,
+  detectDefaultBranch,
+  getGitDiff,
+  getRepoStatus,
+  pushBranchToFork,
+  stageAndCommitConnector,
+} from './services/gitService';
+import {
+  ensureUserFork,
+  fetchConnectorRequestIssues,
+  openPullRequest,
+} from './services/githubService';
+import { getSettings, getWorkStates, saveSettings, upsertWorkState } from './services/store';
+
+let mainWindow: BrowserWindow | null = null;
+
+function createMainWindow(): void {
+  mainWindow = new BrowserWindow({
+    width: 1520,
+    height: 940,
+    minWidth: 1180,
+    minHeight: 740,
+    backgroundColor: '#020617',
+    title: 'Web Scrobbler Connector Studio',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      webviewTag: true,
+      sandbox: false,
+    },
+  });
+
+  // Force popup players (window.open / target="_blank") to stay inside the same <webview>
+  mainWindow.webContents.on('did-attach-webview', (_event, guestWebContents) => {
+    guestWebContents.setWindowOpenHandler(({ url }) => {
+      if (url && /^https?:\/\//i.test(url)) {
+        guestWebContents.loadURL(url);
+      }
+      return { action: 'deny' };
+    });
+  });
+
+  const previewSession = session.fromPartition('persist:scrobbler-preview');
+  const cleanUA = previewSession
+    .getUserAgent()
+    .replace(/Electron\/\S+\s?/g, '')
+    .replace(/web-scrobbler-connector-studio\/\S+\s?/g, '');
+  previewSession.setUserAgent(cleanUA);
+
+  const devServerUrl = process.env.VITE_DEV_SERVER_URL;
+  if (devServerUrl) {
+    mainWindow.loadURL(devServerUrl);
+  } else {
+    mainWindow.loadFile(path.join(__dirname, '../../dist/index.html'));
+  }
+
+  mainWindow.on('closed', () => {
+    mainWindow = null;
+  });
+}
+
+function sendBuildLog(event: BuildLogEvent): void {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('build:log', event);
+  }
+}
+
+function registerIpcHandlers(): void {
+  ipcMain.handle('settings:get', () => getSettings());
+  ipcMain.handle('settings:save', (_e, next: AppSettings) => saveSettings(next));
+
+  ipcMain.handle('dialog:pickDirectory', async () => {
+    if (!mainWindow) return null;
+    const res = await dialog.showOpenDialog(mainWindow, {
+      properties: ['openDirectory', 'createDirectory'],
+    });
+    return res.canceled ? null : res.filePaths[0];
+  });
+
+  ipcMain.handle('dialog:pickFile', async () => {
+    if (!mainWindow) return null;
+    const res = await dialog.showOpenDialog(mainWindow, {
+      properties: ['openFile'],
+    });
+    return res.canceled ? null : res.filePaths[0];
+  });
+
+  ipcMain.handle('shell:openExternal', async (_e, url: string) => {
+    const parsed = new URL(url);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      await shell.openExternal(url);
+    }
+  });
+
+  ipcMain.handle('repo:status', async () => {
+    const { repoDir } = getSettings();
+    return getRepoStatus(repoDir);
+  });
+
+  ipcMain.handle('repo:sync', async (_e, autoCreateFork: boolean) => {
+    const { repoDir, githubToken } = getSettings();
+    return cloneOrSyncRepo({ repoDir, githubToken, autoCreateFork });
+  });
+
+  ipcMain.handle('workstates:get', () => getWorkStates());
+
+  ipcMain.handle('github:fetchIssues', async () => {
+    const { githubToken } = getSettings();
+    return fetchConnectorRequestIssues(githubToken);
+  });
+
+  ipcMain.handle('dom:capture', async (_e, webContentsId: number) => {
+    return captureWebviewDom(webContentsId);
+  });
+
+  ipcMain.handle(
+    'dom:testSelectors',
+    async (_e, params: { webContentsId: number; connectorCode: string }) => {
+      return testConnectorSelectorsInWebview(params.webContentsId, params.connectorCode);
+    }
+  );
+
+  ipcMain.handle(
+    'connector:generateAndApply',
+    async (
+      _e,
+      params: { issue: ConnectorIssue; capture: DomCaptureResult; forceGemini?: boolean }
+    ) => {
+      const settings = getSettings();
+      const mode = settings.analysisMode || 'local-first';
+      let generated;
+
+      if (!params.forceGemini && mode !== 'gemini-only') {
+        const local = tryGenerateConnectorLocally({
+          issue: params.issue,
+          capture: params.capture,
+          allowLowConfidence: mode === 'local-only',
+        });
+
+        if (local.payload) {
+          sendBuildLog({
+            stream: 'system',
+            text: `[OK] Local Pattern Engine matched (${local.confidence}% confidence): ${local.reasonSummary} — skipped Gemini API.\n`,
+            timestamp: new Date().toISOString(),
+          });
+          generated = local.payload;
+        } else if (mode === 'local-only') {
+          throw new Error(
+            `Local Pattern Engine could not build a connector (${local.confidence}% confidence): ${local.reasonSummary}. Switch to "Local First → Gemini Failsafe" in Settings or click Retry with Gemini.`
+          );
+        } else {
+          sendBuildLog({
+            stream: 'system',
+            text: `[Local Engine] Confidence ${local.confidence}% (< ${LOCAL_CONFIDENCE_THRESHOLD}%): ${local.reasonSummary}. Falling back to Gemini API...\n`,
+            timestamp: new Date().toISOString(),
+          });
+        }
+      }
+
+      if (!generated) {
+        const geminiRes = await generateConnectorWithGemini({
+          apiKey: settings.geminiApiKey,
+          model: settings.geminiModel,
+          repoDir: settings.repoDir,
+          issue: params.issue,
+          capture: params.capture,
+        });
+        generated = { ...geminiRes, source: 'gemini' as const };
+        sendBuildLog({
+          stream: 'system',
+          text: `[OK] Gemini API generated connector for ${generated.label}.\n`,
+          timestamp: new Date().toISOString(),
+        });
+      }
+
+      const branchName = `connector/${generated.siteSlug}-${params.issue.number}`;
+      await createOrCheckoutFeatureBranch(settings.repoDir, branchName);
+
+      const { connectorRelPath, connectorAbsPath } = await writeConnectorFiles({
+        repoDir: settings.repoDir,
+        payload: generated,
+      });
+
+      const connectorsTsDiff = await getGitDiff(settings.repoDir, 'src/core/connectors.ts');
+      const connectorCode = await fs.readFile(connectorAbsPath, 'utf8');
+
+      upsertWorkState({
+        issueNumber: params.issue.number,
+        issueTitle: params.issue.title,
+        siteSlug: generated.siteSlug,
+        label: generated.label,
+        branchName,
+        connectorRelPath,
+        status: 'drafted',
+      });
+
+      return {
+        branchName,
+        connectorRelPath,
+        connectorAbsPath,
+        connectorCode,
+        connectorsTsDiff,
+        generated,
+      };
+    }
+  );
+
+  ipcMain.handle(
+    'connector:saveEdits',
+    async (_e, params: { connectorRelPath: string; connectorCode: string }) => {
+      const { repoDir } = getSettings();
+      const absPath = path.join(repoDir, params.connectorRelPath);
+      await fs.writeFile(absPath, params.connectorCode, 'utf8');
+      const [connectorsTsDiff, fullDiff] = await Promise.all([
+        getGitDiff(repoDir, 'src/core/connectors.ts'),
+        getGitDiff(repoDir),
+      ]);
+      return { connectorsTsDiff, fullDiff };
+    }
+  );
+
+  ipcMain.handle('git:diff', async () => {
+    const { repoDir } = getSettings();
+    return getGitDiff(repoDir);
+  });
+
+  ipcMain.handle('build:firefox', async (_e, targetUrl: string) => {
+    const { repoDir, firefoxBinaryPath } = getSettings();
+    const firefoxProfileDir = path.join(app.getPath('userData'), 'firefox-test-profile');
+    return buildAndLaunchFirefox({
+      repoDir,
+      targetUrl,
+      firefoxBinaryPath,
+      firefoxProfileDir,
+      onLog: sendBuildLog,
+    });
+  });
+
+  ipcMain.handle('build:stop', async () => {
+    await stopActiveProcess(sendBuildLog);
+  });
+
+  ipcMain.handle(
+    'git:commitFix',
+    async (
+      _e,
+      params: {
+        issue: ConnectorIssue;
+        siteSlug: string;
+        label: string;
+        branchName: string;
+        connectorRelPath: string;
+      }
+    ) => {
+      const { repoDir } = getSettings();
+      const commitMessage = `Add ${params.label} connector (closes #${params.issue.number})`;
+      const commitSha = await stageAndCommitConnector({
+        repoDir,
+        connectorRelPath: params.connectorRelPath,
+        commitMessage,
+      });
+
+      const updated = upsertWorkState({
+        issueNumber: params.issue.number,
+        issueTitle: params.issue.title,
+        siteSlug: params.siteSlug,
+        label: params.label,
+        branchName: params.branchName,
+        connectorRelPath: params.connectorRelPath,
+        status: 'committed',
+        commitSha,
+      });
+
+      return updated[params.issue.number];
+    }
+  );
+
+  ipcMain.handle('github:createPr', async (_e, input: CreatePrInput) => {
+    const { repoDir, githubToken } = getSettings();
+    if (!githubToken.trim()) {
+      throw new Error('GitHub PAT is required to push and create a Pull Request.');
+    }
+
+    const fork = await ensureUserFork(githubToken, true);
+    const baseBranch = await detectDefaultBranch(repoDir);
+
+    await pushBranchToFork({
+      repoDir,
+      githubToken,
+      forkOwner: fork.forkOwner,
+      branchName: input.branchName,
+    });
+
+    const pr = await openPullRequest({
+      token: githubToken,
+      forkOwner: fork.forkOwner,
+      branchName: input.branchName,
+      baseBranch,
+      title: input.title,
+      body: input.body,
+    });
+
+    const existing = getWorkStates()[input.issueNumber];
+    if (existing) {
+      upsertWorkState({
+        ...existing,
+        status: 'pr_opened',
+        prUrl: pr.prUrl,
+        prNumber: pr.prNumber,
+      });
+    }
+
+    return pr;
+  });
+}
+
+app.whenReady().then(() => {
+  registerIpcHandlers();
+  createMainWindow();
+
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0) {
+      createMainWindow();
+    }
+  });
+});
+
+app.on('window-all-closed', () => {
+  void stopActiveProcess();
+  if (process.platform !== 'darwin') {
+    app.quit();
+  }
+});

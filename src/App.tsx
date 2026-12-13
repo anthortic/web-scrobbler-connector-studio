@@ -1,0 +1,409 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import type {
+  AppliedConnectorResult,
+  AppSettings,
+  BuildLogEvent,
+  ConnectorIssue,
+  DomCaptureResult,
+  IssueWorkState,
+  LiveSelectorTestResult,
+  RepoStatus,
+} from '../shared/types';
+import { TopBar } from './components/TopBar';
+import { IssueQueue } from './components/IssueQueue';
+import { WebviewPane } from './components/WebviewPane';
+import { CodeDiffPanel } from './components/CodeDiffPanel';
+import { TerminalDrawer } from './components/TerminalDrawer';
+import { SettingsModal } from './components/SettingsModal';
+import { PullRequestModal } from './components/PullRequestModal';
+
+const EMPTY_SETTINGS: AppSettings = {
+  repoDir: '',
+  githubToken: '',
+  geminiApiKey: '',
+  geminiModel: 'gemini-2.5-pro',
+  firefoxBinaryPath: '',
+  analysisMode: 'local-first',
+};
+
+export default function App() {
+  const [settings, setSettings] = useState<AppSettings>(EMPTY_SETTINGS);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [prModalOpen, setPrModalOpen] = useState(false);
+
+  const [repoStatus, setRepoStatus] = useState<RepoStatus | null>(null);
+  const [syncingRepo, setSyncingRepo] = useState(false);
+
+  const [issues, setIssues] = useState<ConnectorIssue[]>([]);
+  const [fetchingIssues, setFetchingIssues] = useState(false);
+  const [selectedIssue, setSelectedIssue] = useState<ConnectorIssue | null>(null);
+  const [targetUrl, setTargetUrl] = useState('');
+  const [activeWebviewId, setActiveWebviewId] = useState<number | null>(null);
+
+  const [workStates, setWorkStates] = useState<Record<number, IssueWorkState>>({});
+  const [analyzing, setAnalyzing] = useState(false);
+  const [lastCapture, setLastCapture] = useState<DomCaptureResult | null>(null);
+  const [applied, setApplied] = useState<AppliedConnectorResult | null>(null);
+  const [committing, setCommitting] = useState(false);
+
+  const [terminalOpen, setTerminalOpen] = useState(false);
+  const [logs, setLogs] = useState<BuildLogEvent[]>([]);
+  const [toast, setToast] = useState<{ kind: 'info' | 'error'; text: string } | null>(null);
+  const [copiedToast, setCopiedToast] = useState(false);
+
+  const showToast = useCallback((kind: 'info' | 'error', text: string) => {
+    setToast({ kind, text });
+    setCopiedToast(false);
+    if (kind === 'error') {
+      setLogs((prev) => [
+        ...prev.slice(-800),
+        {
+          stream: 'stderr',
+          text: `[ERROR ${new Date().toLocaleTimeString()}] ${text}\n`,
+          timestamp: new Date().toISOString(),
+        },
+      ]);
+      setTerminalOpen(true);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!toast || toast.kind === 'error') return;
+    const t = setTimeout(() => setToast(null), 6500);
+    return () => clearTimeout(t);
+  }, [toast]);
+
+  useEffect(() => {
+    (async () => {
+      try {
+        const [loadedSettings, status, states] = await Promise.all([
+          window.studioApi.getSettings(),
+          window.studioApi.getRepoStatus(),
+          window.studioApi.getIssueWorkStates(),
+        ]);
+        setSettings(loadedSettings);
+        setRepoStatus(status);
+        setWorkStates(states);
+      } catch (err: unknown) {
+        showToast('error', (err as Error).message);
+      }
+    })();
+
+    const unsubscribe = window.studioApi.onBuildLog((event) => {
+      setLogs((prev) => [...prev.slice(-800), event]);
+    });
+    return unsubscribe;
+  }, [showToast]);
+
+  const appendSystemLog = useCallback((text: string) => {
+    setLogs((prev) => [
+      ...prev.slice(-800),
+      { stream: 'system', text: `${text}\n`, timestamp: new Date().toISOString() },
+    ]);
+  }, []);
+
+  const handleSaveSettings = async (next: AppSettings) => {
+    const saved = await window.studioApi.saveSettings(next);
+    setSettings(saved);
+    const status = await window.studioApi.getRepoStatus();
+    setRepoStatus(status);
+    showToast('info', 'Settings saved.');
+  };
+
+  const handleSyncRepo = async () => {
+    setSyncingRepo(true);
+    setTerminalOpen(true);
+    appendSystemLog('--- Repo Clone / Sync ---');
+    try {
+      const res = await window.studioApi.syncRepo(true);
+      setRepoStatus(res.status);
+      res.log.forEach((line) => appendSystemLog(line));
+      showToast('info', 'Repository synced successfully.');
+    } catch (err: unknown) {
+      const msg = (err as Error).message;
+      appendSystemLog(`Error: ${msg}`);
+      showToast('error', msg);
+    } finally {
+      setSyncingRepo(false);
+    }
+  };
+
+  const handleFetchIssues = async () => {
+    setFetchingIssues(true);
+    try {
+      const list = await window.studioApi.fetchConnectorIssues();
+      setIssues(list);
+      showToast('info', `Loaded ${list.length} open connector request issues (newest first).`);
+    } catch (err: unknown) {
+      showToast('error', (err as Error).message);
+    } finally {
+      setFetchingIssues(false);
+    }
+  };
+
+  const handleSelectIssue = (issue: ConnectorIssue) => {
+    setSelectedIssue(issue);
+    setTargetUrl(issue.extractedUrl || '');
+    setApplied(null);
+    setLastCapture(null);
+  };
+
+  const handleTestLive = useCallback(
+    async (connectorCode: string): Promise<LiveSelectorTestResult | null> => {
+      if (activeWebviewId === null) return null;
+      try {
+        return await window.studioApi.testSelectorsLive({
+          webContentsId: activeWebviewId,
+          connectorCode,
+        });
+      } catch {
+        return null;
+      }
+    },
+    [activeWebviewId]
+  );
+
+  const handleTrackChange = useCallback(
+    (res: LiveSelectorTestResult) => {
+      const state =
+        res.isPlaying === true ? 'Playing' : res.isPlaying === false ? 'Paused' : 'Unknown';
+      appendSystemLog(
+        `[LIVE] ${res.artist || '?'} — ${res.track || '?'} (${state})`
+      );
+    },
+    [appendSystemLog]
+  );
+
+  const runConnectorGeneration = async (
+    issue: ConnectorIssue,
+    capture: DomCaptureResult,
+    forceGemini = false
+  ) => {
+    const result = await window.studioApi.generateAndApplyConnector({
+      issue,
+      capture,
+      forceGemini,
+    });
+
+    setApplied(result);
+    const [nextStatus, nextStates] = await Promise.all([
+      window.studioApi.getRepoStatus(),
+      window.studioApi.getIssueWorkStates(),
+    ]);
+    setRepoStatus(nextStatus);
+    setWorkStates(nextStates);
+    const engineTag =
+      result.generated.source === 'local'
+        ? `Local Engine (${result.generated.confidence ?? ''}%)`
+        : 'Gemini API';
+    appendSystemLog(
+      `[OK] Generated ${result.connectorRelPath} via ${engineTag} on branch ${result.branchName}`
+    );
+    showToast('info', `Generated ${result.connectorRelPath} via ${engineTag}.`);
+  };
+
+  const handleAnalyzeAndGenerate = async (webContentsId: number) => {
+    if (!selectedIssue) return;
+    if (!repoStatus?.exists) {
+      showToast('error', 'Please click "Clone / Sync Repo" first before generating a connector.');
+      return;
+    }
+
+    setAnalyzing(true);
+    try {
+      const capture = await window.studioApi.captureWebviewDom(webContentsId);
+      setLastCapture(capture);
+      await runConnectorGeneration(selectedIssue, capture, false);
+    } catch (err: unknown) {
+      showToast('error', (err as Error).message);
+    } finally {
+      setAnalyzing(false);
+    }
+  };
+
+  const handleRetryWithGemini = async () => {
+    if (!selectedIssue || !lastCapture) return;
+    setAnalyzing(true);
+    setTerminalOpen(true);
+    appendSystemLog('--- Retrying analysis with Gemini API failsafe ---');
+    try {
+      await runConnectorGeneration(selectedIssue, lastCapture, true);
+    } catch (err: unknown) {
+      showToast('error', (err as Error).message);
+    } finally {
+      setAnalyzing(false);
+    }
+  };
+
+  const handleSaveConnectorEdits = async (connectorCode: string) => {
+    if (!applied) return;
+    const { connectorsTsDiff } = await window.studioApi.saveConnectorEdits({
+      connectorRelPath: applied.connectorRelPath,
+      connectorCode,
+    });
+    setApplied({
+      ...applied,
+      connectorCode,
+      connectorsTsDiff,
+    });
+    showToast('info', `Saved changes to ${applied.connectorRelPath}.`);
+  };
+
+  const handleCommitFix = async () => {
+    if (!selectedIssue || !applied) return;
+    setCommitting(true);
+    setTerminalOpen(true);
+    appendSystemLog(`--- Staging & Committing #${selectedIssue.number} (${applied.branchName}) ---`);
+    try {
+      const committed = await window.studioApi.commitConfirmedFix({
+        issue: selectedIssue,
+        siteSlug: applied.generated.siteSlug,
+        label: applied.generated.label,
+        branchName: applied.branchName,
+        connectorRelPath: applied.connectorRelPath,
+      });
+      const [nextStatus, nextStates] = await Promise.all([
+        window.studioApi.getRepoStatus(),
+        window.studioApi.getIssueWorkStates(),
+      ]);
+      setRepoStatus(nextStatus);
+      setWorkStates(nextStates);
+      appendSystemLog(
+        `[OK] Committed ${committed.commitSha || ''} on ${applied.branchName}: Add ${applied.generated.label} connector (closes #${selectedIssue.number})`
+      );
+      showToast('info', `Committed connector on branch ${applied.branchName}.`);
+    } catch (err: unknown) {
+      showToast('error', (err as Error).message);
+    } finally {
+      setCommitting(false);
+    }
+  };
+
+  const committedStates = useMemo(
+    () => Object.values(workStates).filter((s) => s.status === 'committed'),
+    [workStates]
+  );
+
+  const handleCreatePr = async (input: {
+    issueNumber: number;
+    branchName: string;
+    title: string;
+    body: string;
+  }) => {
+    setTerminalOpen(true);
+    appendSystemLog(`--- Pushing ${input.branchName} & Opening Pull Request ---`);
+    try {
+      const res = await window.studioApi.createPullRequest(input);
+      const nextStates = await window.studioApi.getIssueWorkStates();
+      setWorkStates(nextStates);
+      appendSystemLog(`[OK] Pushed ${res.headRef} -> ${res.baseRef}`);
+      appendSystemLog(`[OK] Pull Request #${res.prNumber} created: ${res.prUrl}`);
+      showToast('info', `Pull Request #${res.prNumber} created: ${res.prUrl}`);
+      return res;
+    } catch (err: unknown) {
+      showToast('error', (err as Error).message);
+      throw err;
+    }
+  };
+
+  return (
+    <div className="h-screen w-screen flex flex-col bg-slate-950 text-slate-100 overflow-hidden">
+      <TopBar
+        repoStatus={repoStatus}
+        syncingRepo={syncingRepo}
+        fetchingIssues={fetchingIssues}
+        issueCount={issues.length}
+        committedCount={committedStates.length}
+        onSyncRepo={handleSyncRepo}
+        onFetchIssues={handleFetchIssues}
+        onOpenSettings={() => setSettingsOpen(true)}
+        onOpenPrModal={() => setPrModalOpen(true)}
+      />
+
+      {toast && (
+        <div
+          className={`px-4 py-2 text-xs flex items-center justify-between gap-3 border-b ${
+            toast.kind === 'error'
+              ? 'bg-rose-950/90 border-rose-800 text-rose-200'
+              : 'bg-indigo-950/90 border-indigo-800 text-indigo-200'
+          }`}
+        >
+          <span className="select-text break-all">{toast.text}</span>
+          <div className="flex items-center gap-2 shrink-0">
+            {toast.kind === 'error' && (
+              <button
+                onClick={async () => {
+                  await navigator.clipboard.writeText(toast.text);
+                  setCopiedToast(true);
+                  setTimeout(() => setCopiedToast(false), 2000);
+                }}
+                className="px-2 py-0.5 rounded bg-rose-900 hover:bg-rose-800 border border-rose-700 text-[11px] text-rose-100"
+              >
+                {copiedToast ? 'Copied' : 'Copy Error'}
+              </button>
+            )}
+            <button
+              onClick={() => setToast(null)}
+              className="text-[11px] opacity-75 hover:opacity-100"
+            >
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
+
+      <main className="flex-1 flex min-h-0 overflow-hidden">
+        <IssueQueue
+          issues={issues}
+          selectedIssue={selectedIssue}
+          workStates={workStates}
+          onSelectIssue={handleSelectIssue}
+        />
+
+        <WebviewPane
+          selectedIssue={selectedIssue}
+          targetUrl={targetUrl}
+          onUrlChange={setTargetUrl}
+          analyzing={analyzing}
+          onAnalyze={handleAnalyzeAndGenerate}
+          onWebviewIdChange={setActiveWebviewId}
+        />
+
+        <CodeDiffPanel
+          applied={applied}
+          lastCapture={lastCapture}
+          workState={selectedIssue ? workStates[selectedIssue.number] : undefined}
+          activeWebviewId={activeWebviewId}
+          committing={committing}
+          retryingGemini={analyzing}
+          onSaveEdits={handleSaveConnectorEdits}
+          onRetryWithGemini={handleRetryWithGemini}
+          onTestLive={handleTestLive}
+          onTrackChange={handleTrackChange}
+          onCommitFix={handleCommitFix}
+        />
+      </main>
+
+      <TerminalDrawer
+        open={terminalOpen}
+        logs={logs}
+        onToggle={() => setTerminalOpen((o) => !o)}
+        onClear={() => setLogs([])}
+      />
+
+      <SettingsModal
+        open={settingsOpen}
+        settings={settings}
+        onClose={() => setSettingsOpen(false)}
+        onSave={handleSaveSettings}
+      />
+
+      <PullRequestModal
+        open={prModalOpen}
+        committedStates={committedStates}
+        onClose={() => setPrModalOpen(false)}
+        onSubmitPr={handleCreatePr}
+      />
+    </div>
+  );
+}

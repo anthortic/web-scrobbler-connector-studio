@@ -1,0 +1,160 @@
+import { GoogleGenAI, Type } from '@google/genai';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import type {
+  ConnectorIssue,
+  DomCaptureResult,
+  GeneratedConnectorPayload,
+} from '../../shared/types';
+
+async function loadRepoFewShotContext(repoDir: string): Promise<{
+  connectorsTsSnippet: string;
+  sampleConnectors: Array<{ filename: string; content: string }>;
+}> {
+  const connectorsTsPath = path.join(repoDir, 'src/core/connectors.ts');
+  let connectorsTsRaw = '';
+  try {
+    connectorsTsRaw = await fs.readFile(connectorsTsPath, 'utf8');
+  } catch {
+    throw new Error(`Could not read ${connectorsTsPath}. Ensure the repo is cloned and synced.`);
+  }
+
+  const lines = connectorsTsRaw.split('\n');
+  const head = lines.slice(0, 75).join('\n');
+  const tail = lines.slice(-65).join('\n');
+  const connectorsTsSnippet = `${head}\n// ... existing entries omitted ...\n${tail}`;
+
+  const connectorsDir = path.join(repoDir, 'src/connectors');
+  const preferredSamples = ['radionomy.ts', 'somafm.ts', 'radioparadise.ts', 'nts-live.ts', 'kexp.ts'];
+  const allFiles = (await fs.readdir(connectorsDir)).filter((f) => f.endsWith('.ts'));
+
+  const chosen: string[] = [];
+  for (const pref of preferredSamples) {
+    if (allFiles.includes(pref) && chosen.length < 3) {
+      chosen.push(pref);
+    }
+  }
+
+  if (chosen.length < 3) {
+    for (const file of allFiles) {
+      if (chosen.includes(file)) continue;
+      const content = await fs.readFile(path.join(connectorsDir, file), 'utf8');
+      if (content.split('\n').length <= 60 && content.includes('Connector.')) {
+        chosen.push(file);
+        if (chosen.length >= 3) break;
+      }
+    }
+  }
+
+  const sampleConnectors = await Promise.all(
+    chosen.map(async (filename) => ({
+      filename,
+      content: await fs.readFile(path.join(connectorsDir, filename), 'utf8'),
+    }))
+  );
+
+  return { connectorsTsSnippet, sampleConnectors };
+}
+
+export const SYSTEM_INSTRUCTION = [
+  'You are a senior maintainer of the open-source "web-scrobbler/web-scrobbler" browser extension.',
+  'Inspect the live sanitized DOM snapshot, MediaSession metadata, and <audio>/<video> telemetry captured while music is playing, and generate an idiomatic, minimal, reliable Web Scrobbler TypeScript connector.',
+  '',
+  'Follow official web-scrobbler connector conventions strictly:',
+  '1. Every connector file begins with "export {};" so TypeScript treats it as a module while referencing globals (Connector, Util, MetadataFilter).',
+  '2. Prefer declarative selector properties whenever possible: playerSelector, artistSelector, trackSelector (or artistTrackSelector), albumSelector, trackArtSelector, currentTimeSelector, durationSelector, pauseButtonSelector / playButtonSelector, or isPlaying().',
+  '3. If navigator.mediaSession.metadata has accurate live artist & track values, you may use Connector.useMediaSessionApi() when appropriate.',
+  '4. Do NOT call .trim() or return || null inside custom getters — web-scrobbler core handles trimming and null normalization automatically.',
+  '5. Avoid brittle random CSS-in-JS hashes when semantic IDs, data-testid, aria-label, or stable structural classes exist.',
+  '6. Match exact formatting and js filename extension convention shown in the repo src/core/connectors.ts.',
+].join('\n');
+
+export async function generateConnectorWithGemini(params: {
+  apiKey: string;
+  model: string;
+  repoDir: string;
+  issue: ConnectorIssue;
+  capture: DomCaptureResult;
+}): Promise<GeneratedConnectorPayload> {
+  if (!params.apiKey.trim()) {
+    throw new Error('Gemini API Key is not configured. Please add it in Settings.');
+  }
+
+  const { connectorsTsSnippet, sampleConnectors } = await loadRepoFewShotContext(params.repoDir);
+
+  const samplesBlock = sampleConnectors
+    .map((s) => '### Sample: src/connectors/' + s.filename + '\n' + s.content.trim())
+    .join('\n\n');
+
+  const userPrompt = [
+    '## GitHub Connector Request Issue',
+    '- Issue: #' + params.issue.number,
+    '- Title: ' + params.issue.title,
+    '- Description:\n' + params.issue.body.slice(0, 2000),
+    '',
+    '## Live Playback Capture',
+    '- URL: ' + params.capture.url,
+    '- Document Title: ' + params.capture.title,
+    '- MediaSession Metadata: ' + JSON.stringify(params.capture.mediaSession, null, 2),
+    '- Media Elements: ' + JSON.stringify(params.capture.mediaElements, null, 2),
+    '',
+    '## Existing Repo Reference: src/core/connectors.ts',
+    connectorsTsSnippet,
+    '',
+    '## Existing Repo Sample Connectors',
+    samplesBlock,
+    '',
+    '## Captured Sanitized DOM Snapshot (captured while music is playing)',
+    params.capture.sanitizedHtml,
+    '',
+    'Analyze the DOM snapshot and playback metadata, determine the exact selectors and playback detection logic, and return the structured JSON response.',
+  ].join('\n');
+
+  const ai = new GoogleGenAI({ apiKey: params.apiKey.trim() });
+  const response = await ai.models.generateContent({
+    model: params.model.trim() || 'gemini-2.5-pro',
+    contents: userPrompt,
+    config: {
+      systemInstruction: SYSTEM_INSTRUCTION,
+      temperature: 0.15,
+      responseMimeType: 'application/json',
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          siteSlug: { type: Type.STRING },
+          label: { type: Type.STRING },
+          id: { type: Type.STRING },
+          matches: { type: Type.ARRAY, items: { type: Type.STRING } },
+          connectorCode: { type: Type.STRING },
+          connectorsTsEntry: { type: Type.STRING },
+          detectedSelectorsSummary: { type: Type.STRING },
+          notes: { type: Type.STRING },
+        },
+        required: [
+          'siteSlug',
+          'label',
+          'id',
+          'matches',
+          'connectorCode',
+          'connectorsTsEntry',
+          'detectedSelectorsSummary',
+          'notes',
+        ],
+      },
+    },
+  });
+
+  const text = response.text;
+  if (!text) {
+    throw new Error('Gemini returned an empty response.');
+  }
+
+  const parsed = JSON.parse(text) as GeneratedConnectorPayload;
+  parsed.siteSlug = parsed.siteSlug
+    .toLowerCase()
+    .replace(/\.ts$/, '')
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+
+  return parsed;
+}

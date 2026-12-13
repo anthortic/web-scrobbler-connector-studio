@@ -1,0 +1,227 @@
+import type { ConnectorIssue, CreatePrResult } from '../../shared/types';
+
+const UPSTREAM_OWNER = 'web-scrobbler';
+const UPSTREAM_REPO = 'web-scrobbler';
+const API_BASE = 'https://api.github.com';
+
+interface GithubIssueRaw {
+  id: number;
+  number: number;
+  title: string;
+  body: string | null;
+  html_url: string;
+  created_at: string;
+  updated_at: string;
+  pull_request?: unknown;
+  labels: Array<string | { name?: string }>;
+  user?: { login?: string } | null;
+}
+
+function buildHeaders(token?: string): Record<string, string> {
+  const headers: Record<string, string> = {
+    Accept: 'application/vnd.github+json',
+    'X-GitHub-Api-Version': '2022-11-28',
+    'User-Agent': 'web-scrobbler-connector-studio/1.0',
+  };
+  if (token?.trim()) {
+    headers.Authorization = `Bearer ${token.trim()}`;
+  }
+  return headers;
+}
+
+const IGNORED_DOMAINS = [
+  'github.com',
+  'githubusercontent.com',
+  'web-scrobbler.com',
+  'last.fm',
+  'libre.fm',
+  'listenbrainz.org',
+  'imgur.com',
+  'giphy.com',
+];
+
+const IGNORED_EXTENSIONS = /\.(png|jpe?g|gif|webp|svg|ico|pdf|zip|mp4|mov)(\?.*)?$/i;
+
+export function extractTargetUrl(title: string, body: string): string | null {
+  const combined = `${title}\n${body}`;
+  const urlRegex = /https?:\/\/[^\s<>"'`)\]]+/gi;
+  const matches = combined.match(urlRegex) || [];
+
+  for (const raw of matches) {
+    const cleaned = raw.replace(/[.,;:!?]+$/, '');
+    try {
+      const parsed = new URL(cleaned);
+      const host = parsed.hostname.toLowerCase();
+      if (IGNORED_DOMAINS.some((d) => host === d || host.endsWith(`.${d}`))) {
+        continue;
+      }
+      if (IGNORED_EXTENSIONS.test(parsed.pathname)) {
+        continue;
+      }
+      return parsed.toString();
+    } catch {
+      // ignore malformed URL
+    }
+  }
+
+  const domainRegex =
+    /\b((?:[a-z0-9-]+\.)+(?:com|org|net|fm|io|tv|radio|co|uk|de|fr|nl|pl|cz|br|jp|ru|audio|music|stream|live|me|app)(?:\/[^\s<>"'`)\]]*)?)\b/gi;
+  const domainMatches = combined.match(domainRegex) || [];
+  for (const rawDomain of domainMatches) {
+    const cleaned = rawDomain.replace(/[.,;:!?]+$/, '');
+    const lower = cleaned.toLowerCase();
+    if (IGNORED_DOMAINS.some((d) => lower.includes(d))) continue;
+    if (IGNORED_EXTENSIONS.test(lower)) continue;
+    return `https://${cleaned}`;
+  }
+
+  return null;
+}
+
+function parseNextLink(linkHeader: string | null): string | null {
+  if (!linkHeader) return null;
+  const parts = linkHeader.split(',');
+  for (const part of parts) {
+    const match = part.match(/<([^>]+)>;\s*rel="next"/);
+    if (match?.[1]) return match[1];
+  }
+  return null;
+}
+
+export async function fetchConnectorRequestIssues(token: string): Promise<ConnectorIssue[]> {
+  const results: ConnectorIssue[] = [];
+  let nextUrl: string | null =
+    `${API_BASE}/repos/${UPSTREAM_OWNER}/${UPSTREAM_REPO}/issues` +
+    `?state=open&labels=connector,request&sort=created&direction=desc&per_page=100`;
+
+  let pageGuard = 0;
+  while (nextUrl && pageGuard < 20) {
+    pageGuard += 1;
+    const res = await fetch(nextUrl, { headers: buildHeaders(token) });
+    if (!res.ok) {
+      const errText = await res.text();
+      throw new Error(`GitHub API error (${res.status}): ${errText}`);
+    }
+
+    const batch = (await res.json()) as GithubIssueRaw[];
+    for (const item of batch) {
+      if (item.pull_request) continue;
+
+      const body = item.body ?? '';
+      results.push({
+        id: item.id,
+        number: item.number,
+        title: item.title,
+        body,
+        htmlUrl: item.html_url,
+        createdAt: item.created_at,
+        updatedAt: item.updated_at,
+        labels: item.labels
+          .map((l) => (typeof l === 'string' ? l : l.name || ''))
+          .filter(Boolean),
+        extractedUrl: extractTargetUrl(item.title, body),
+        userLogin: item.user?.login ?? 'unknown',
+      });
+    }
+
+    nextUrl = parseNextLink(res.headers.get('link'));
+  }
+
+  results.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+  return results;
+}
+
+export async function getAuthenticatedGithubUser(token: string): Promise<string> {
+  if (!token.trim()) {
+    throw new Error('GitHub Personal Access Token is required.');
+  }
+  const res = await fetch(`${API_BASE}/user`, { headers: buildHeaders(token) });
+  if (!res.ok) {
+    throw new Error(`Failed to authenticate GitHub PAT (${res.status}): ${await res.text()}`);
+  }
+  const data = (await res.json()) as { login: string };
+  return data.login;
+}
+
+export async function getUpstreamDefaultBranch(token?: string): Promise<string> {
+  const res = await fetch(`${API_BASE}/repos/${UPSTREAM_OWNER}/${UPSTREAM_REPO}`, {
+    headers: buildHeaders(token),
+  });
+  if (!res.ok) return 'master';
+  const data = (await res.json()) as { default_branch?: string };
+  return data.default_branch || 'master';
+}
+
+export async function ensureUserFork(
+  token: string,
+  createIfMissing: boolean
+): Promise<{ forkOwner: string; forkCloneUrl: string; created: boolean }> {
+  const login = await getAuthenticatedGithubUser(token);
+  const checkRes = await fetch(`${API_BASE}/repos/${login}/${UPSTREAM_REPO}`, {
+    headers: buildHeaders(token),
+  });
+
+  if (checkRes.ok) {
+    const repo = (await checkRes.json()) as { clone_url: string };
+    return { forkOwner: login, forkCloneUrl: repo.clone_url, created: false };
+  }
+
+  if (!createIfMissing) {
+    throw new Error(`Fork ${login}/${UPSTREAM_REPO} does not exist yet.`);
+  }
+
+  const forkRes = await fetch(`${API_BASE}/repos/${UPSTREAM_OWNER}/${UPSTREAM_REPO}/forks`, {
+    method: 'POST',
+    headers: {
+      ...buildHeaders(token),
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ default_branch_only: false }),
+  });
+
+  if (!forkRes.ok) {
+    throw new Error(`Failed to create GitHub fork (${forkRes.status}): ${await forkRes.text()}`);
+  }
+
+  const forked = (await forkRes.json()) as { clone_url: string };
+  await new Promise((r) => setTimeout(r, 2500));
+  return { forkOwner: login, forkCloneUrl: forked.clone_url, created: true };
+}
+
+export async function openPullRequest(params: {
+  token: string;
+  forkOwner: string;
+  branchName: string;
+  baseBranch: string;
+  title: string;
+  body: string;
+}): Promise<CreatePrResult> {
+  const headRef = `${params.forkOwner}:${params.branchName}`;
+  const res = await fetch(`${API_BASE}/repos/${UPSTREAM_OWNER}/${UPSTREAM_REPO}/pulls`, {
+    method: 'POST',
+    headers: {
+      ...buildHeaders(params.token),
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      title: params.title,
+      body: params.body,
+      head: headRef,
+      base: params.baseBranch,
+      maintainer_can_modify: true,
+    }),
+  });
+
+  if (!res.ok) {
+    const errBody = await res.text();
+    throw new Error(`Failed to open Pull Request (${res.status}): ${errBody}`);
+  }
+
+  const pr = (await res.json()) as { html_url: string; number: number };
+  return {
+    prUrl: pr.html_url,
+    prNumber: pr.number,
+    headRef,
+    baseRef: params.baseBranch,
+  };
+}
