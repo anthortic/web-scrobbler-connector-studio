@@ -21,7 +21,7 @@ const EMPTY_SETTINGS: AppSettings = {
   repoDir: '',
   githubToken: '',
   geminiApiKey: '',
-  geminiModel: 'gemini-2.5-pro',
+  geminiModel: 'gemini-3.8-flash',
   firefoxBinaryPath: '',
   analysisMode: 'local-first',
 };
@@ -45,6 +45,7 @@ export default function App() {
   const [lastCapture, setLastCapture] = useState<DomCaptureResult | null>(null);
   const [applied, setApplied] = useState<AppliedConnectorResult | null>(null);
   const [committing, setCommitting] = useState(false);
+  const [diagnosing, setDiagnosing] = useState(false);
 
   const [terminalOpen, setTerminalOpen] = useState(false);
   const [logs, setLogs] = useState<BuildLogEvent[]>([]);
@@ -177,21 +178,16 @@ export default function App() {
   const runConnectorGeneration = async (
     issue: ConnectorIssue,
     capture: DomCaptureResult,
-    forceGemini = false
+    forceGemini = false,
+    webContentsIdForCheck?: number
   ) => {
-    const result = await window.studioApi.generateAndApplyConnector({
+    let result = await window.studioApi.generateAndApplyConnector({
       issue,
       capture,
       forceGemini,
     });
 
     setApplied(result);
-    const [nextStatus, nextStates] = await Promise.all([
-      window.studioApi.getRepoStatus(),
-      window.studioApi.getIssueWorkStates(),
-    ]);
-    setRepoStatus(nextStatus);
-    setWorkStates(nextStates);
     const engineTag =
       result.generated.source === 'local'
         ? `Local Engine (${result.generated.confidence ?? ''}%)`
@@ -199,7 +195,108 @@ export default function App() {
     appendSystemLog(
       `[OK] Generated ${result.connectorRelPath} via ${engineTag} on branch ${result.branchName}`
     );
-    showToast('info', `Generated ${result.connectorRelPath} via ${engineTag}.`);
+
+    // 1-shot Auto-Diagnose: immediately verify live in the webview; if selectors missed artist/track/player, send Analysis details back to Gemini to diagnose & fix
+    const wcId = webContentsIdForCheck ?? activeWebviewId;
+    const canAutoDiagnose =
+      wcId !== null &&
+      settings.analysisMode !== 'local-only' &&
+      Boolean(settings.geminiApiKey?.trim());
+
+    if (canAutoDiagnose && wcId !== null) {
+      try {
+        const liveCheck = await window.studioApi.testSelectorsLive({
+          webContentsId: wcId,
+          connectorCode: result.connectorCode,
+        });
+
+        const missedTarget =
+          !liveCheck.playerFound || !liveCheck.artist || !liveCheck.track;
+
+        if (missedTarget) {
+          setDiagnosing(true);
+          setTerminalOpen(true);
+          appendSystemLog(
+            `[Auto-Diagnose] Live check missed target (player=${liveCheck.playerFound}, artist=${liveCheck.artist || 'none'}, track=${liveCheck.track || 'none'}) — sending Analysis pane details back to AI for diagnosis & fix...`
+          );
+          const freshCapture = await window.studioApi
+            .captureWebviewDom(wcId)
+            .catch(() => capture);
+          setLastCapture(freshCapture);
+
+          result = await window.studioApi.diagnoseAndFixConnector({
+            issue,
+            previousCode: result.connectorCode,
+            previousSummary: result.generated.detectedSelectorsSummary,
+            previousNotes: result.generated.notes,
+            capture: freshCapture,
+            liveTest: liveCheck,
+            connectorRelPath: result.connectorRelPath,
+            branchName: result.branchName,
+          });
+          setApplied(result);
+          showToast('info', `Auto-diagnosed and updated ${result.connectorRelPath}.`);
+        } else {
+          showToast('info', `Generated ${result.connectorRelPath} via ${engineTag}.`);
+        }
+      } catch (diagErr: unknown) {
+        appendSystemLog(`[Auto-Diagnose] Skipped/failed: ${(diagErr as Error).message}`);
+      } finally {
+        setDiagnosing(false);
+      }
+    } else {
+      showToast('info', `Generated ${result.connectorRelPath} via ${engineTag}.`);
+    }
+
+    const [nextStatus, nextStates] = await Promise.all([
+      window.studioApi.getRepoStatus(),
+      window.studioApi.getIssueWorkStates(),
+    ]);
+    setRepoStatus(nextStatus);
+    setWorkStates(nextStates);
+  };
+
+  const handleDiagnoseAndFix = async (params: {
+    code: string;
+    liveTest: LiveSelectorTestResult | null;
+    userHint?: string;
+  }) => {
+    if (!selectedIssue || !applied) return;
+    setDiagnosing(true);
+    setTerminalOpen(true);
+    appendSystemLog('--- Sending Analysis pane details & live check results to AI for Diagnosis & Fix ---');
+    try {
+      const freshCapture =
+        activeWebviewId !== null
+          ? await window.studioApi.captureWebviewDom(activeWebviewId).catch(() => lastCapture)
+          : lastCapture;
+
+      if (!freshCapture) {
+        throw new Error('No DOM snapshot available to diagnose.');
+      }
+      setLastCapture(freshCapture);
+
+      const fixed = await window.studioApi.diagnoseAndFixConnector({
+        issue: selectedIssue,
+        previousCode: params.code,
+        previousSummary: applied.generated.detectedSelectorsSummary,
+        previousNotes: applied.generated.notes,
+        capture: freshCapture,
+        liveTest: params.liveTest,
+        userHint: params.userHint,
+        connectorRelPath: applied.connectorRelPath,
+        branchName: applied.branchName,
+      });
+
+      setApplied(fixed);
+      const nextStatus = await window.studioApi.getRepoStatus();
+      setRepoStatus(nextStatus);
+      showToast('info', `Diagnosis & fix applied to ${fixed.connectorRelPath}.`);
+    } catch (err: unknown) {
+      showToast('error', (err as Error).message);
+    } finally {
+      setDiagnosing(false);
+    }
   };
 
   const handleAnalyzeAndGenerate = async (webContentsId: number) => {
@@ -213,7 +310,7 @@ export default function App() {
     try {
       const capture = await window.studioApi.captureWebviewDom(webContentsId);
       setLastCapture(capture);
-      await runConnectorGeneration(selectedIssue, capture, false);
+      await runConnectorGeneration(selectedIssue, capture, false, webContentsId);
     } catch (err: unknown) {
       showToast('error', (err as Error).message);
     } finally {
@@ -376,8 +473,10 @@ export default function App() {
           activeWebviewId={activeWebviewId}
           committing={committing}
           retryingGemini={analyzing}
+          diagnosing={diagnosing}
           onSaveEdits={handleSaveConnectorEdits}
           onRetryWithGemini={handleRetryWithGemini}
+          onDiagnoseAndFix={handleDiagnoseAndFix}
           onTestLive={handleTestLive}
           onTrackChange={handleTrackChange}
           onCommitFix={handleCommitFix}

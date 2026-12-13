@@ -10,6 +10,7 @@ import {
   Loader2,
   Radio,
   RefreshCw,
+  Wrench,
 } from 'lucide-react';
 import type {
   AppliedConnectorResult,
@@ -32,8 +33,14 @@ interface CodeDiffPanelProps {
   activeWebviewId: number | null;
   committing: boolean;
   retryingGemini: boolean;
+  diagnosing: boolean;
   onSaveEdits: (code: string) => Promise<void>;
   onRetryWithGemini: () => void;
+  onDiagnoseAndFix: (params: {
+    code: string;
+    liveTest: LiveSelectorTestResult | null;
+    userHint?: string;
+  }) => Promise<void>;
   onTestLive: (code: string) => Promise<LiveSelectorTestResult | null>;
   onTrackChange: (res: LiveSelectorTestResult) => void;
   onCommitFix: () => void;
@@ -46,8 +53,10 @@ export const CodeDiffPanel: React.FC<CodeDiffPanelProps> = ({
   activeWebviewId,
   committing,
   retryingGemini,
+  diagnosing,
   onSaveEdits,
   onRetryWithGemini,
+  onDiagnoseAndFix,
   onTestLive,
   onTrackChange,
   onCommitFix,
@@ -64,6 +73,7 @@ export const CodeDiffPanel: React.FC<CodeDiffPanelProps> = ({
   const [lastCheckedAt, setLastCheckedAt] = useState<string | null>(null);
   const [trackHistory, setTrackHistory] = useState<TrackChangeEntry[]>([]);
   const [justChanged, setJustChanged] = useState(false);
+  const [diagnoseHint, setDiagnoseHint] = useState('');
 
   const inFlightRef = useRef(false);
   const lastTrackKeyRef = useRef<string>('');
@@ -276,6 +286,48 @@ export const CodeDiffPanel: React.FC<CodeDiffPanelProps> = ({
             </div>
           )}
 
+          {(!liveTest.playerFound || !liveTest.artist || !liveTest.track || liveTest.warnings.length > 0) && (
+            <div className="pt-1.5 border-t border-slate-800/80 space-y-1.5">
+              <div className="text-[10px] text-amber-300 font-medium">
+                Selectors incomplete or not matching — send Analysis details back to AI for diagnosis &amp; fix:
+              </div>
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  value={diagnoseHint}
+                  onChange={(e) => setDiagnoseHint(e.target.value)}
+                  placeholder="Optional hint (e.g. current Artist - Track)"
+                  className="flex-1 px-2 py-1 rounded bg-slate-900 border border-slate-700 text-[11px] text-slate-200 placeholder:text-slate-600 focus:outline-none focus:border-violet-500"
+                />
+                <button
+                  type="button"
+                  disabled={diagnosing}
+                  onClick={async () => {
+                    await onDiagnoseAndFix({
+                      code: draftCode,
+                      liveTest,
+                      userHint: diagnoseHint.trim() || undefined,
+                    });
+                    setDiagnoseHint('');
+                  }}
+                  className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded text-[11px] font-semibold bg-violet-600 hover:bg-violet-500 text-white disabled:opacity-50"
+                >
+                  {diagnosing ? (
+                    <>
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                      Diagnosing...
+                    </>
+                  ) : (
+                    <>
+                      <Wrench className="w-3 h-3" />
+                      Diagnose &amp; Fix
+                    </>
+                  )}
+                </button>
+              </div>
+            </div>
+          )}
+
           {trackHistory.length > 0 && (
             <div className="pt-1 border-t border-slate-800/80 space-y-0.5">
               <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">
@@ -447,6 +499,55 @@ export const CodeDiffPanel: React.FC<CodeDiffPanelProps> = ({
 
         {tab === 'capture' && (
           <div className="flex-1 overflow-y-auto p-3 space-y-3 text-xs">
+            <div className="p-2.5 rounded bg-violet-950/30 border border-violet-800/60 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold text-violet-300">Send Analysis Back for AI Diagnosis &amp; Fix</span>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  value={diagnoseHint}
+                  onChange={(e) => setDiagnoseHint(e.target.value)}
+                  placeholder="Optional hint (e.g. Artist is 'X', Track is 'Y')"
+                  className="flex-1 px-2.5 py-1.5 rounded bg-slate-950 border border-slate-700 text-xs text-slate-200 placeholder:text-slate-600 focus:outline-none focus:border-violet-500"
+                />
+                <button
+                  type="button"
+                  disabled={diagnosing}
+                  onClick={async () => {
+                    await onDiagnoseAndFix({
+                      code: draftCode,
+                      liveTest,
+                      userHint: diagnoseHint.trim() || undefined,
+                    });
+                    setDiagnoseHint('');
+                  }}
+                  className="shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded text-xs font-semibold bg-violet-600 hover:bg-violet-500 text-white disabled:opacity-50"
+                >
+                  {diagnosing ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      Diagnosing...
+                    </>
+                  ) : (
+                    <>
+                      <Wrench className="w-3.5 h-3.5" />
+                      Diagnose &amp; Fix
+                    </>
+                  )}
+                </button>
+              </div>
+            </div>
+
+            {applied.generated.diagnosis && (
+              <div className="p-2.5 rounded bg-emerald-950/30 border border-emerald-800/60">
+                <div className="font-semibold text-emerald-400 mb-1">AI Diagnosis &amp; Fix Applied</div>
+                <p className="text-slate-200 whitespace-pre-wrap leading-relaxed">
+                  {applied.generated.diagnosis}
+                </p>
+              </div>
+            )}
+
             <div className="p-2.5 rounded bg-slate-950 border border-slate-800">
               <div className="font-semibold text-indigo-400 mb-1">Detected Selectors</div>
               <p className="text-slate-300 whitespace-pre-wrap leading-relaxed">

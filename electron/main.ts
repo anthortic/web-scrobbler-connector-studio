@@ -6,16 +6,24 @@ import type {
   BuildLogEvent,
   ConnectorIssue,
   CreatePrInput,
+  DiagnoseAndFixInput,
   DomCaptureResult,
 } from '../shared/types';
 import { buildAndLaunchFirefox, stopActiveProcess } from './services/buildRunnerService';
 import { writeConnectorFiles } from './services/connectorWriterService';
 import { captureWebviewDom, testConnectorSelectorsInWebview } from './services/domCaptureService';
-import { generateConnectorWithGemini } from './services/geminiService';
+import {
+  diagnoseAndFixConnectorWithGemini,
+  generateConnectorWithGemini,
+} from './services/geminiService';
 import {
   LOCAL_CONFIDENCE_THRESHOLD,
   tryGenerateConnectorLocally,
 } from './services/localAnalyzerService';
+import {
+  getRepoPatternIndex,
+  invalidateRepoPatternCache,
+} from './services/repoPatternMinerService';
 import {
   cloneOrSyncRepo,
   createOrCheckoutFeatureBranch,
@@ -120,7 +128,9 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('repo:sync', async (_e, autoCreateFork: boolean) => {
     const { repoDir, githubToken } = getSettings();
-    return cloneOrSyncRepo({ repoDir, githubToken, autoCreateFork });
+    const res = await cloneOrSyncRepo({ repoDir, githubToken, autoCreateFork });
+    invalidateRepoPatternCache();
+    return res;
   });
 
   ipcMain.handle('workstates:get', () => getWorkStates());
@@ -131,7 +141,16 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle('dom:capture', async (_e, webContentsId: number) => {
-    return captureWebviewDom(webContentsId);
+    const { repoDir } = getSettings();
+    const repoIndex = await getRepoPatternIndex(repoDir);
+    if (repoIndex) {
+      sendBuildLog({
+        stream: 'system',
+        text: `[Repo Pattern Bank] Indexed ${repoIndex.totalConnectorFiles} connectors (${repoIndex.declarativeProfileCount} declarative profiles) from src/connectors/\n`,
+        timestamp: new Date().toISOString(),
+      });
+    }
+    return captureWebviewDom(webContentsId, repoIndex);
   });
 
   ipcMain.handle(
@@ -225,6 +244,45 @@ function registerIpcHandlers(): void {
       };
     }
   );
+
+  ipcMain.handle('connector:diagnoseAndFix', async (_e, input: DiagnoseAndFixInput) => {
+    const settings = getSettings();
+    const fixed = await diagnoseAndFixConnectorWithGemini({
+      apiKey: settings.geminiApiKey,
+      model: settings.geminiModel,
+      repoDir: settings.repoDir,
+      input,
+    });
+
+    // Keep the existing connector filename/slug so we patch in place without leaving orphan files
+    const existingSlug = path.basename(input.connectorRelPath, '.ts');
+    if (existingSlug) {
+      fixed.siteSlug = existingSlug;
+    }
+
+    const { connectorRelPath, connectorAbsPath } = await writeConnectorFiles({
+      repoDir: settings.repoDir,
+      payload: fixed,
+    });
+
+    const connectorsTsDiff = await getGitDiff(settings.repoDir, 'src/core/connectors.ts');
+    const connectorCode = await fs.readFile(connectorAbsPath, 'utf8');
+
+    sendBuildLog({
+      stream: 'system',
+      text: `[OK] AI Diagnosis & Fix applied: ${fixed.diagnosis || 'Updated selectors'}\n`,
+      timestamp: new Date().toISOString(),
+    });
+
+    return {
+      branchName: input.branchName,
+      connectorRelPath,
+      connectorAbsPath,
+      connectorCode,
+      connectorsTsDiff,
+      generated: fixed,
+    };
+  });
 
   ipcMain.handle(
     'connector:saveEdits',

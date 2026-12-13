@@ -17,6 +17,7 @@ const studioApi: StudioApi = {
   captureWebviewDom: (webContentsId) => ipcRenderer.invoke('dom:capture', webContentsId),
   testSelectorsLive: (params) => ipcRenderer.invoke('dom:testSelectors', params),
   generateAndApplyConnector: (params) => ipcRenderer.invoke('connector:generateAndApply', params),
+  diagnoseAndFixConnector: (input) => ipcRenderer.invoke('connector:diagnoseAndFix', input),
   saveConnectorEdits: (params) => ipcRenderer.invoke('connector:saveEdits', params),
   getCurrentDiff: () => ipcRenderer.invoke('git:diff'),
 

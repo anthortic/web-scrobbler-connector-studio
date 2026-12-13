@@ -4,8 +4,9 @@ import type {
   LiveSelectorTestResult,
   LocalDomAnalysis,
 } from '../../shared/types';
+import type { RepoPatternIndex } from './repoPatternMinerService';
 
-function capturePageInWebview(): DomCaptureResult {
+function capturePageInWebview(repoIndex: RepoPatternIndex | null): DomCaptureResult {
   const MAX_HTML_CHARS = 95000;
   const STRIP_TAGS = new Set([
     'SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'LINK', 'META',
@@ -58,7 +59,8 @@ function capturePageInWebview(): DomCaptureResult {
     };
   }
 
-  function isElementVisible(el: Element): boolean {
+  function isElementVisible(el: Element | null): boolean {
+    if (!el) return false;
     try {
       const style = window.getComputedStyle(el);
       if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
@@ -69,6 +71,31 @@ function capturePageInWebview(): DomCaptureResult {
     } catch {
       return true;
     }
+  }
+
+  function safeQuery(sel?: string): Element | null {
+    if (!sel) return null;
+    try {
+      return document.querySelector(sel);
+    } catch {
+      return null;
+    }
+  }
+
+  function isGenericSelector(sel?: string): boolean {
+    if (!sel) return true;
+    const s = sel.trim().toLowerCase();
+    return /^(body|html|main|header|footer|div|span|p|a|h1|h2|h3|#app|#root|#main|\.title|\.name|\.artist|\.track|\.song|\.content)$/.test(
+      s
+    );
+  }
+
+  function isPlausibleMetaText(text: string): boolean {
+    if (text.length < 2 || text.length > 130) return false;
+    if (/^(home|about|contact|menu|login|sign in|search|listen|live|donate|schedule|privacy|cookies|volume|mute|share|settings|loading\.\.\.|unknown)$/i.test(text)) {
+      return false;
+    }
+    return true;
   }
 
   function isStableClass(cls: string): boolean {
@@ -107,14 +134,8 @@ function capturePageInWebview(): DomCaptureResult {
     }
 
     const stableAttrs = [
-      'data-testid',
-      'data-test',
-      'data-cy',
-      'itemprop',
-      'data-amplitude-song-info',
-      'data-track',
-      'data-artist',
-      'data-role',
+      'data-testid', 'data-test', 'data-cy', 'itemprop',
+      'data-amplitude-song-info', 'data-track', 'data-artist', 'data-role',
     ];
     for (const attr of stableAttrs) {
       const val = el.getAttribute(attr);
@@ -131,17 +152,14 @@ function capturePageInWebview(): DomCaptureResult {
       const sel = '.' + CSS.escape(cls);
       if (testSel(sel)) return sel;
     }
-
     if (classes.length >= 2) {
       const sel = '.' + CSS.escape(classes[0]) + '.' + CSS.escape(classes[1]);
       if (testSel(sel)) return sel;
     }
-
     for (const cls of classes) {
       const sel = tag + '.' + CSS.escape(cls);
       if (testSel(sel)) return sel;
     }
-
     if (tag === 'button' || el.getAttribute('role') === 'button') {
       const aria = el.getAttribute('aria-label') || el.getAttribute('title');
       if (aria && aria.length < 40) {
@@ -166,7 +184,6 @@ function capturePageInWebview(): DomCaptureResult {
       }
       parent = parent.parentElement;
     }
-
     return undefined;
   }
 
@@ -228,16 +245,12 @@ function capturePageInWebview(): DomCaptureResult {
       }
     }
 
-    // Check if the player container itself carries a playing state class
     if (!playingStateSelector && playerRoot instanceof Element) {
       const cls = playerRoot.getAttribute('class') || '';
       const m = cls.match(/\b(is-playing|playing|plyr--playing|jp-state-playing|amplitude-playing|audio-playing|mejs__playing)\b/i);
-      if (m?.[1]) {
-        playingStateSelector = '.' + CSS.escape(m[1]);
-      }
+      if (m?.[1]) playingStateSelector = '.' + CSS.escape(m[1]);
     }
 
-    // Detect <img> artwork or background-image artwork
     const imgs = Array.from(playerRoot.querySelectorAll('img'));
     for (const img of imgs) {
       if (!isElementVisible(img)) continue;
@@ -277,11 +290,7 @@ function capturePageInWebview(): DomCaptureResult {
       const t = (node.textContent || '').trim();
       if (!/^\d{1,2}:\d{2}(:\d{2})?$/.test(t)) continue;
       const hint = (node.getAttribute('class') || '') + ' ' + (node.id || '');
-      if (
-        !currentTimeSelector &&
-        /current|elapsed|progress|pos|start|time/i.test(hint) &&
-        !/dur|total|end|rem/i.test(hint)
-      ) {
+      if (!currentTimeSelector && /current|elapsed|progress|pos|start|time/i.test(hint) && !/dur|total|end|rem/i.test(hint)) {
         currentTimeSelector = buildUniqueSelector(node);
       } else if (!durationSelector && /dur|total|end|length/i.test(hint)) {
         durationSelector = buildUniqueSelector(node);
@@ -296,6 +305,133 @@ function capturePageInWebview(): DomCaptureResult {
       currentTimeSelector,
       durationSelector,
     };
+  }
+
+  // Stage 1: Test ALL declarative connectors mined from local <repoDir>/src/connectors/*.ts
+  function matchAgainstRepoConnectors(): LocalDomAnalysis | null {
+    if (!repoIndex || !repoIndex.profiles.length) return null;
+
+    let best: { score: number; analysis: LocalDomAnalysis } | null = null;
+
+    for (const prof of repoIndex.profiles) {
+      const playerEl = prof.playerSelector ? safeQuery(prof.playerSelector) : null;
+      if (prof.playerSelector && !playerEl) continue;
+
+      const artistEl = prof.artistSelector ? safeQuery(prof.artistSelector) : null;
+      const trackEl = prof.trackSelector ? safeQuery(prof.trackSelector) : null;
+      const atEl = prof.artistTrackSelector ? safeQuery(prof.artistTrackSelector) : null;
+
+      const artistText = (artistEl?.textContent || '').replace(/\s+/g, ' ').trim();
+      const trackText = (trackEl?.textContent || '').replace(/\s+/g, ' ').trim();
+      const atText = (atEl?.textContent || '').replace(/\s+/g, ' ').trim();
+
+      const validPair =
+        Boolean(artistEl && trackEl && artistEl !== trackEl) &&
+        isElementVisible(artistEl) &&
+        isElementVisible(trackEl) &&
+        isPlausibleMetaText(artistText) &&
+        isPlausibleMetaText(trackText) &&
+        artistText.toLowerCase() !== trackText.toLowerCase();
+
+      const validCombined =
+        Boolean(atEl) &&
+        isElementVisible(atEl) &&
+        isPlausibleMetaText(atText) &&
+        /\s+[-–—]\s+/.test(atText);
+
+      if (!validPair && !validCombined) continue;
+
+      // Guard against false positives from overly generic selectors
+      let specificity = 0;
+      if (prof.playerSelector && !isGenericSelector(prof.playerSelector) && isElementVisible(playerEl)) {
+        specificity += 28;
+      }
+      if (validPair) {
+        if (!isGenericSelector(prof.artistSelector)) specificity += 24;
+        else specificity += 8;
+        if (!isGenericSelector(prof.trackSelector)) specificity += 24;
+        else specificity += 8;
+      } else if (validCombined) {
+        if (!isGenericSelector(prof.artistTrackSelector)) specificity += 42;
+        else specificity += 12;
+      }
+
+      const pauseEl = prof.pauseButtonSelector ? safeQuery(prof.pauseButtonSelector) : null;
+      const playEl = prof.playButtonSelector ? safeQuery(prof.playButtonSelector) : null;
+      const artEl = prof.trackArtSelector ? safeQuery(prof.trackArtSelector) : null;
+      const albumEl = prof.albumSelector ? safeQuery(prof.albumSelector) : null;
+      const timeEl = prof.currentTimeSelector ? safeQuery(prof.currentTimeSelector) : null;
+      const durEl = prof.durationSelector ? safeQuery(prof.durationSelector) : null;
+
+      if (pauseEl && isElementVisible(pauseEl)) specificity += 16;
+      else if (playEl && !isElementVisible(playEl)) specificity += 14;
+      if (artEl && isElementVisible(artEl)) specificity += 8;
+      if (albumEl && isElementVisible(albumEl)) specificity += 4;
+      if (timeEl || durEl) specificity += 5;
+      if (prof.isMultiSite) specificity += 4;
+
+      // Extra boost if matched text also agrees with live MediaSession metadata
+      if (mediaSession?.artist && mediaSession?.title) {
+        const msA = mediaSession.artist.toLowerCase();
+        const msT = mediaSession.title.toLowerCase();
+        if (
+          (validPair && artistText.toLowerCase().includes(msA) && trackText.toLowerCase().includes(msT)) ||
+          (validCombined && atText.toLowerCase().includes(msA) && atText.toLowerCase().includes(msT))
+        ) {
+          specificity += 18;
+        }
+      }
+
+      if (specificity < 76) continue;
+
+      const confidence = Math.min(98, specificity);
+      if (!best || confidence > best.score) {
+        const extras = detectPlaybackAndExtras(playerEl || document);
+        const reasons = [
+          `Matched existing connector pattern from src/connectors/${prof.file} (${prof.label})`,
+          validPair
+            ? `Live DOM verified: "${artistText}" — "${trackText}"`
+            : `Live DOM verified: "${atText}"`,
+        ];
+        if (prof.isMultiSite) {
+          reasons.push(`Note: ${prof.file} is a shared multi-site connector in src/core/connectors.ts`);
+        }
+
+        best = {
+          score: confidence,
+          analysis: {
+            strategy: 'repo-connector-match',
+            platformName: prof.label,
+            matchedConnectorFile: prof.file,
+            minedConnectorCount: repoIndex.totalConnectorFiles,
+            confidence,
+            reasons,
+            playerSelector:
+              (playerEl ? prof.playerSelector : undefined) ||
+              buildUniqueSelector(findLCA(artistEl || atEl, trackEl || atEl)),
+            artistSelector: validPair ? prof.artistSelector : undefined,
+            trackSelector: validPair ? prof.trackSelector : undefined,
+            artistTrackSelector: !validPair && validCombined ? prof.artistTrackSelector : undefined,
+            albumSelector: albumEl ? prof.albumSelector : undefined,
+            trackArtSelector: (artEl ? prof.trackArtSelector : undefined) || extras.trackArtSelector,
+            pauseButtonSelector:
+              (pauseEl && isElementVisible(pauseEl) ? prof.pauseButtonSelector : undefined) ||
+              extras.pauseButtonSelector,
+            playButtonSelector:
+              (playEl && !isElementVisible(playEl) ? prof.playButtonSelector : undefined) ||
+              extras.playButtonSelector,
+            playingStateSelector: extras.playingStateSelector,
+            currentTimeSelector: (timeEl ? prof.currentTimeSelector : undefined) || extras.currentTimeSelector,
+            durationSelector: (durEl ? prof.durationSelector : undefined) || extras.durationSelector,
+            hasActiveAudioElement,
+            sampleArtist: validPair ? artistText : undefined,
+            sampleTrack: validPair ? trackText : atText,
+          },
+        };
+      }
+    }
+
+    return best ? best.analysis : null;
   }
 
   function matchOracleInDom(
@@ -359,6 +495,7 @@ function capturePageInWebview(): DomCaptureResult {
 
     return {
       strategy: 'mediasession-oracle',
+      minedConnectorCount: repoIndex?.totalConnectorFiles,
       confidence: Math.min(confidence, 96),
       reasons: [
         `Matched ${sourceLabel} ("${artistStr}" — "${trackStr}") directly to verified DOM selectors`,
@@ -380,9 +517,10 @@ function capturePageInWebview(): DomCaptureResult {
   }
 
   function scoreBestPlayerContainer(): Element {
+    const learnedPlayerSet = new Set(repoIndex?.learnedTokens.player || []);
     const candidates = Array.from(
       document.querySelectorAll(
-        '[id*="player" i], [class*="player" i], [class*="now-playing" i], [class*="nowplaying" i], [id*="nowplaying" i], [class*="audio-bar" i], footer, [role="region"]'
+        '[id*="player" i], [class*="player" i], [class*="now-playing" i], [class*="nowplaying" i], [id*="nowplaying" i], [class*="audio" i], footer, [role="region"]'
       )
     ).filter(isElementVisible);
 
@@ -391,12 +529,17 @@ function capturePageInWebview(): DomCaptureResult {
 
     for (const el of candidates) {
       const rect = el.getBoundingClientRect();
-      // Skip tiny icons or the entire document wrapper
       if (rect.width < 120 || rect.height < 28 || rect.height > window.innerHeight * 0.85) continue;
 
       let score = 0;
-      const hint = (el.id || '') + ' ' + (el.getAttribute('class') || '');
+      const hint = ((el.id || '') + ' ' + (el.getAttribute('class') || '')).toLowerCase();
       if (/player|now[-_]?play|audio[-_]?bar|stream[-_]?bar/i.test(hint)) score += 20;
+      for (const cls of Array.from(el.classList || [])) {
+        if (learnedPlayerSet.has(cls.toLowerCase())) {
+          score += 14;
+          break;
+        }
+      }
       if (el.querySelector('button, [role="button"], [class*="play" i], [class*="pause" i]')) score += 25;
       if (el.querySelector('audio, video, input[type="range"], progress')) score += 15;
       if (/\b\d{1,2}:\d{2}\b/.test(el.textContent || '')) score += 15;
@@ -419,168 +562,9 @@ function capturePageInWebview(): DomCaptureResult {
   function runLocalAnalysis(): LocalDomAnalysis {
     const reasons: string[] = [];
 
-    // Stage 1: 15+ Known Radio / Streaming / Audio Player Platform Fingerprints
-    const fingerprints: Array<{
-      name: string;
-      player: string;
-      artist?: string;
-      track?: string;
-      artistTrack?: string;
-      pause?: string;
-      play?: string;
-      playingState?: string;
-      art?: string;
-    }> = [
-      {
-        name: 'AmplitudeJS',
-        player: '.amplitude-playing, #player, .player',
-        artist: '[data-amplitude-song-info="artist"]',
-        track: '[data-amplitude-song-info="name"]',
-        playingState: '.amplitude-playing',
-        art: '[data-amplitude-song-info="cover_art_url"]',
-      },
-      {
-        name: 'AzuraCast',
-        player: '.radio-player-widget, #radio-player-controls',
-        artist: '.now-playing-artist',
-        track: '.now-playing-title',
-        pause: '.radio-control-pause-button',
-        art: '.now-playing-art img',
-      },
-      {
-        name: 'Centova Cast',
-        player: '.cc_streaminfo, #cc_strinfo_song',
-        artist: '#cc_strinfo_trackartist',
-        track: '#cc_strinfo_tracktitle',
-        artistTrack: '.cc_streaminfo',
-      },
-      {
-        name: 'Sonaar MP3 Player',
-        player: '.iron-audioplayer, .srp_player_boxed',
-        artist: '.srp_track_artist, .artist-name',
-        track: '.srp_track_title, .track-name',
-        playingState: '.audio-playing',
-      },
-      {
-        name: 'Radio.co',
-        player: '.radioco-player, .radioco-nowPlaying',
-        artistTrack: '.radioco-nowPlaying',
-      },
-      {
-        name: 'Radiojar',
-        player: '.rj-player, #rj-player',
-        artist: '.rj-artist, .rj-track-artist',
-        track: '.rj-title, .rj-track-title',
-        artistTrack: '.rj-now-playing',
-      },
-      {
-        name: 'RadioKing',
-        player: '.rk-player, .radioking-player',
-        artist: '.rk-artist, .track-artist',
-        track: '.rk-title, .track-title',
-      },
-      {
-        name: 'LibreTime / Airtime',
-        player: '.airtime-player, #headerLiveHolder',
-        artistTrack: '#currentShow, .on-air-track',
-      },
-      {
-        name: 'Live365',
-        player: '.live365-player, [class*="PlayerBar"]',
-        artist: '.live365-artist, [class*="TrackArtist"]',
-        track: '.live365-title, [class*="TrackTitle"]',
-      },
-      {
-        name: 'WordPress Cue',
-        player: '.cue-playlist',
-        artist: '.cue-current-track-artist',
-        track: '.cue-current-track-title',
-        playingState: '.cue-playlist.is-playing',
-      },
-      {
-        name: 'Podlove / Castos',
-        player: '.podlove-web-player, .castos-player',
-        artist: '.show-title, .podcast-title',
-        track: '.episode-title',
-      },
-      {
-        name: 'Plyr',
-        player: '.plyr',
-        artist: '.plyr__artist',
-        track: '.plyr__title',
-        playingState: '.plyr--playing',
-      },
-      {
-        name: 'MediaElement.js',
-        player: '.mejs__container',
-        artistTrack: '.mejs__title, .mejs-title',
-        pause: '.mejs__pause button',
-        play: '.mejs__play button',
-      },
-      {
-        name: 'jPlayer',
-        player: '.jp-audio, .jp-jplayer',
-        artistTrack: '.jp-title',
-        play: '.jp-play',
-        pause: '.jp-pause',
-        playingState: '.jp-state-playing',
-      },
-      {
-        name: 'Navidrome / Subsonic',
-        player: '.react-jinke-music-player-main',
-        artist: '.music-player-panel .song-artist, .audio-title a:last-child',
-        track: '.music-player-panel .song-title, .audio-title a:first-child',
-      },
-    ];
-
-    for (const fp of fingerprints) {
-      const artistEl = fp.artist ? document.querySelector(fp.artist) : null;
-      const trackEl = fp.track ? document.querySelector(fp.track) : null;
-      const atEl = fp.artistTrack ? document.querySelector(fp.artistTrack) : null;
-
-      const artistText = (artistEl?.textContent || '').trim();
-      const trackText = (trackEl?.textContent || '').trim();
-      const atText = (atEl?.textContent || '').trim();
-
-      if ((artistText && trackText) || (atText && /\s[-–—]\s/.test(atText))) {
-        const playerEl =
-          document.querySelector(fp.player) ||
-          findLCA(artistEl, trackEl) ||
-          atEl?.parentElement ||
-          null;
-        const playerSelector = buildUniqueSelector(playerEl) || fp.player.split(',')[0].trim();
-        const extras = detectPlaybackAndExtras(playerEl || document);
-        reasons.push(`Matched known player platform: ${fp.name}`);
-        return {
-          strategy: 'platform-fingerprint',
-          platformName: fp.name,
-          confidence: 95,
-          reasons,
-          playerSelector,
-          artistSelector: artistText ? fp.artist : undefined,
-          trackSelector: trackText ? fp.track : undefined,
-          artistTrackSelector: !artistText && atText ? fp.artistTrack : undefined,
-          pauseButtonSelector:
-            (fp.pause && document.querySelector(fp.pause) ? fp.pause : undefined) ||
-            extras.pauseButtonSelector,
-          playButtonSelector:
-            (fp.play && document.querySelector(fp.play) ? fp.play : undefined) ||
-            extras.playButtonSelector,
-          playingStateSelector:
-            (fp.playingState && document.querySelector(fp.playingState)
-              ? fp.playingState
-              : undefined) || extras.playingStateSelector,
-          trackArtSelector:
-            (fp.art && document.querySelector(fp.art) ? fp.art : undefined) ||
-            extras.trackArtSelector,
-          currentTimeSelector: extras.currentTimeSelector,
-          durationSelector: extras.durationSelector,
-          hasActiveAudioElement,
-          sampleArtist: artistText || undefined,
-          sampleTrack: trackText || atText || undefined,
-        };
-      }
-    }
+    // Stage 1: Repo-Wide Mined Connectors (all 400+ real connectors from src/connectors/*.ts)
+    const repoMatch = matchAgainstRepoConnectors();
+    if (repoMatch) return repoMatch;
 
     // Stage 2A: MediaSession Oracle Matching
     if (mediaSession?.artist && mediaSession?.title) {
@@ -609,7 +593,11 @@ function capturePageInWebview(): DomCaptureResult {
       if (titleMatch) return titleMatch;
     }
 
-    // Stage 3: Scored Active Player Container + Semantic DOM Heuristics
+    // Stage 3: Repo-Trained Statistical Semantic Scoring
+    const learnedArtistSet = new Set(repoIndex?.learnedTokens.artist || []);
+    const learnedTrackSet = new Set(repoIndex?.learnedTokens.track || []);
+    const learnedATSet = new Set(repoIndex?.learnedTokens.artistTrack || []);
+
     const searchScope = scoreBestPlayerContainer();
     const leafNodes = Array.from(
       searchScope.querySelectorAll('span, div, p, a, h1, h2, h3, h4, strong, em, marquee')
@@ -621,15 +609,10 @@ function capturePageInWebview(): DomCaptureResult {
 
     for (const el of leafNodes) {
       const text = (el.textContent || '').replace(/\s+/g, ' ').trim();
-      if (text.length < 2 || text.length > 140) continue;
-      if (
-        /^(home|about|contact|menu|login|sign in|search|listen|live|donate|schedule|privacy|cookies|volume|mute|share|settings)$/i.test(
-          text
-        )
-      ) {
-        continue;
-      }
+      if (!isPlausibleMetaText(text)) continue;
 
+      const classesLower = Array.from(el.classList || []).map((c) => c.toLowerCase());
+      const idLower = (el.id || '').toLowerCase();
       const hint = [
         el.id || '',
         el.getAttribute('class') || '',
@@ -643,11 +626,10 @@ function capturePageInWebview(): DomCaptureResult {
       if (!sel) continue;
 
       let artistScore = 0;
-      if (
-        /\b(artist|performer|band|author|singer|byArtist)\b|track[-_]?artist|song[-_]?artist|now[-_]?playing[-_]?artist/i.test(
-          hint
-        )
-      ) {
+      if (classesLower.some((c) => learnedArtistSet.has(c)) || learnedArtistSet.has(idLower)) {
+        artistScore += 42;
+      }
+      if (/\b(artist|performer|band|author|singer|byArtist)\b|track[-_]?artist|song[-_]?artist|now[-_]?playing[-_]?artist/i.test(hint)) {
         artistScore += 48;
       }
       if (/player|now[-_]?play|current|meta/i.test(hint)) artistScore += 10;
@@ -656,19 +638,13 @@ function capturePageInWebview(): DomCaptureResult {
       }
 
       let trackScore = 0;
-      if (
-        /\b(track|song|track[-_]?title|song[-_]?title|track[-_]?name|song[-_]?name|now[-_]?playing[-_]?title)\b/i.test(
-          hint
-        ) &&
-        !/artist/i.test(hint)
-      ) {
+      if (classesLower.some((c) => learnedTrackSet.has(c)) || learnedTrackSet.has(idLower)) {
+        trackScore += 42;
+      }
+      if (/\b(track|song|track[-_]?title|song[-_]?title|track[-_]?name|song[-_]?name|now[-_]?playing[-_]?title)\b/i.test(hint) && !/artist/i.test(hint)) {
         trackScore += 48;
       }
-      if (
-        /player|now[-_]?play|current|meta/i.test(hint) &&
-        /title|name/i.test(hint) &&
-        !/artist/i.test(hint)
-      ) {
+      if (/player|now[-_]?play|current|meta/i.test(hint) && /title|name/i.test(hint) && !/artist/i.test(hint)) {
         trackScore += 36;
       }
       if (trackScore > 0 && (!bestTrack || trackScore > bestTrack.score)) {
@@ -677,6 +653,9 @@ function capturePageInWebview(): DomCaptureResult {
 
       if (/^[^-–—|]{2,60}\s+[-–—]\s+[^-–—|]{2,80}$/.test(text)) {
         let combScore = searchScope !== document.body ? 38 : 28;
+        if (classesLower.some((c) => learnedATSet.has(c)) || learnedATSet.has(idLower)) {
+          combScore += 28;
+        }
         if (/now[-_]?play|current|track|song|player|meta|info|marquee|ticker/i.test(hint)) {
           combScore += 30;
         }
@@ -711,21 +690,14 @@ function capturePageInWebview(): DomCaptureResult {
 
       reasons.push(
         hasPair
-          ? `Semantic selectors matched artist ("${bestArtist!.text}") and track ("${bestTrack!.text}")`
-          : `Semantic combined artist-track matched ("${bestCombined!.text}")`
+          ? `Repo-trained semantic selectors matched artist ("${bestArtist!.text}") and track ("${bestTrack!.text}")`
+          : `Repo-trained combined artist-track matched ("${bestCombined!.text}")`
       );
       if (!playerSelector) reasons.push('Missing stable playerSelector container');
-      if (
-        !extras.pauseButtonSelector &&
-        !extras.playButtonSelector &&
-        !extras.playingStateSelector &&
-        !hasActiveAudioElement
-      ) {
-        reasons.push('Could not verify playback state selector or active <audio>');
-      }
 
       return {
         strategy: 'semantic-heuristic',
+        minedConnectorCount: repoIndex?.totalConnectorFiles,
         confidence: Math.min(confidence, 92),
         reasons,
         playerSelector,
@@ -744,9 +716,12 @@ function capturePageInWebview(): DomCaptureResult {
       };
     }
 
-    reasons.push('No high-confidence local selector pattern matched');
+    reasons.push(
+      `Checked ${repoIndex?.declarativeProfileCount || 0} repo connector profiles — no high-confidence local pattern matched`
+    );
     return {
       strategy: 'none',
+      minedConnectorCount: repoIndex?.totalConnectorFiles,
       confidence: 0,
       reasons,
       hasActiveAudioElement,
@@ -1003,13 +978,16 @@ function evaluateSelectorsInPage(sels: ParsedConnectorSelectors): LiveSelectorTe
   };
 }
 
-export async function captureWebviewDom(webContentsId: number): Promise<DomCaptureResult> {
+export async function captureWebviewDom(
+  webContentsId: number,
+  repoIndex: RepoPatternIndex | null = null
+): Promise<DomCaptureResult> {
   const wc = webContents.fromId(webContentsId);
   if (!wc || wc.isDestroyed()) {
     throw new Error('Target webview is not ready. Please load a site first.');
   }
 
-  const script = `(${capturePageInWebview.toString()})()`;
+  const script = `(${capturePageInWebview.toString()})(${JSON.stringify(repoIndex)})`;
   const result = (await wc.executeJavaScript(script, true)) as DomCaptureResult;
   if (!result || typeof result.sanitizedHtml !== 'string') {
     throw new Error('Failed to capture DOM snapshot from webview.');

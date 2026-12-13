@@ -17,7 +17,7 @@ const store = new Store<StoreSchema>({
       repoDir: defaultRepoDir,
       githubToken: '',
       geminiApiKey: '',
-      geminiModel: 'gemini-2.5-pro',
+      geminiModel: 'gemini-3.8-flash',
       firefoxBinaryPath: '',
       analysisMode: 'local-first',
     },

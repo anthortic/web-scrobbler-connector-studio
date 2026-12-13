@@ -111,7 +111,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 type="text"
                 value={form.geminiModel}
                 onChange={(e) => setForm({ ...form, geminiModel: e.target.value })}
-                placeholder="gemini-2.5-pro"
+                placeholder="gemini-3.8-flash"
                 className="w-full px-3 py-2 rounded-md bg-slate-950 border border-slate-800 text-slate-200 font-mono focus:outline-none focus:border-indigo-500"
               />
             </div>

@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import type {
   ConnectorIssue,
+  DiagnoseAndFixInput,
   DomCaptureResult,
   GeneratedConnectorPayload,
 } from '../../shared/types';
@@ -112,7 +113,7 @@ export async function generateConnectorWithGemini(params: {
 
   const ai = new GoogleGenAI({ apiKey: params.apiKey.trim() });
   const response = await ai.models.generateContent({
-    model: params.model.trim() || 'gemini-2.5-pro',
+    model: params.model.trim() || 'gemini-3.8-flash',
     contents: userPrompt,
     config: {
       systemInstruction: SYSTEM_INSTRUCTION,
@@ -155,6 +156,126 @@ export async function generateConnectorWithGemini(params: {
     .replace(/\.ts$/, '')
     .replace(/[^a-z0-9-]+/g, '-')
     .replace(/^-+|-+$/g, '');
+
+  return parsed;
+}
+
+export async function diagnoseAndFixConnectorWithGemini(params: {
+  apiKey: string;
+  model: string;
+  repoDir: string;
+  input: DiagnoseAndFixInput;
+}): Promise<GeneratedConnectorPayload> {
+  if (!params.apiKey.trim()) {
+    throw new Error('Gemini API Key is not configured. Please add it in Settings.');
+  }
+
+  const { connectorsTsSnippet, sampleConnectors } = await loadRepoFewShotContext(params.repoDir);
+  const { input } = params;
+
+  const samplesBlock = sampleConnectors
+    .map((s) => '### Sample: src/connectors/' + s.filename + '\n' + s.content.trim())
+    .join('\n\n');
+
+  const diagnosisPrompt = [
+    '## Task: Diagnose & Fix a Failing Web Scrobbler Connector',
+    'The previous connector attempt failed live verification on the playing website. Diagnose WHY it failed using the Analysis Pane details, Live Selector Check telemetry, and fresh DOM snapshot below, then return a corrected connector.',
+    '',
+    '## GitHub Connector Request Issue',
+    '- Issue: #' + input.issue.number,
+    '- Title: ' + input.issue.title,
+    '- Description:\n' + input.issue.body.slice(0, 1500),
+    '',
+    '## Previous Connector Code (FAILED)',
+    input.previousCode,
+    '',
+    '## Analysis Pane Details from Previous Attempt',
+    '### Detected Selectors Summary',
+    input.previousSummary || '(none)',
+    '### Previous Notes',
+    input.previousNotes || '(none)',
+    '### Local Analyzer Telemetry',
+    JSON.stringify(input.capture.localAnalysis ?? null, null, 2),
+    '',
+    '## Live In-Pane Selector Check Results (Observed Failure)',
+    JSON.stringify(input.liveTest ?? { note: 'Live check returned no match' }, null, 2),
+    '',
+    input.userHint?.trim()
+      ? '## User Hint (HIGH PRIORITY)\n' + input.userHint.trim() + '\n'
+      : '',
+    '## Fresh Live Playback Capture',
+    '- URL: ' + input.capture.url,
+    '- Document Title: ' + input.capture.title,
+    '- MediaSession Metadata: ' + JSON.stringify(input.capture.mediaSession, null, 2),
+    '- Media Elements: ' + JSON.stringify(input.capture.mediaElements, null, 2),
+    '',
+    '## Existing Repo Reference: src/core/connectors.ts',
+    connectorsTsSnippet,
+    '',
+    '## Existing Repo Sample Connectors',
+    samplesBlock,
+    '',
+    '## Fresh Sanitized DOM Snapshot (captured while music is playing)',
+    input.capture.sanitizedHtml,
+    '',
+    'Instructions:',
+    '1. Verify EVERY CSS selector you output actually exists verbatim in the Fresh Sanitized DOM Snapshot above.',
+    '2. If artist and track appear together in one element (e.g. "Artist - Track"), use Connector.artistTrackSelector (or custom Connector.getArtist / Connector.getTrack if custom splitting is needed).',
+    '3. If a single button toggles class/attribute instead of hiding/showing separate play/pause buttons, use Connector.isPlaying = () => ... or inspect the <audio> element.',
+    '4. Explain clearly in the "diagnosis" field what failed in the previous attempt and exactly what you changed to fix it.',
+  ].join('\n');
+
+  const ai = new GoogleGenAI({ apiKey: params.apiKey.trim() });
+  const response = await ai.models.generateContent({
+    model: params.model.trim() || 'gemini-3.8-flash',
+    contents: diagnosisPrompt,
+    config: {
+      systemInstruction: SYSTEM_INSTRUCTION,
+      temperature: 0.1,
+      responseMimeType: 'application/json',
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          diagnosis: {
+            type: Type.STRING,
+            description: 'Concise diagnosis of why the previous selectors failed and what was fixed',
+          },
+          siteSlug: { type: Type.STRING },
+          label: { type: Type.STRING },
+          id: { type: Type.STRING },
+          matches: { type: Type.ARRAY, items: { type: Type.STRING } },
+          connectorCode: { type: Type.STRING },
+          connectorsTsEntry: { type: Type.STRING },
+          detectedSelectorsSummary: { type: Type.STRING },
+          notes: { type: Type.STRING },
+        },
+        required: [
+          'diagnosis',
+          'siteSlug',
+          'label',
+          'id',
+          'matches',
+          'connectorCode',
+          'connectorsTsEntry',
+          'detectedSelectorsSummary',
+          'notes',
+        ],
+      },
+    },
+  });
+
+  const text = response.text;
+  if (!text) {
+    throw new Error('Gemini returned an empty diagnosis response.');
+  }
+
+  const parsed = JSON.parse(text) as GeneratedConnectorPayload;
+  parsed.siteSlug = parsed.siteSlug
+    .toLowerCase()
+    .replace(/\.ts$/, '')
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  parsed.source = 'gemini';
 
   return parsed;
 }

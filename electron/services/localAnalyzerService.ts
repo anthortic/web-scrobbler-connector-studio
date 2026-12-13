@@ -124,6 +124,12 @@ export function tryGenerateConnectorLocally(params: {
 
   const summaryLines = [
     `Strategy: ${analysis.strategy}${analysis.platformName ? ` (${analysis.platformName})` : ''}`,
+    analysis.matchedConnectorFile
+      ? `Matched Repo Connector: src/connectors/${analysis.matchedConnectorFile}`
+      : '',
+    analysis.minedConnectorCount
+      ? `Repo Pattern Bank: ${analysis.minedConnectorCount} local connectors indexed`
+      : '',
     `Confidence: ${analysis.confidence}%`,
     ...analysis.reasons.map((r) => `- ${r}`),
     analysis.sampleArtist ? `- Sample Artist: ${analysis.sampleArtist}` : '',

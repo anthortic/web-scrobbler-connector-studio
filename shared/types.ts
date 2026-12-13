@@ -10,8 +10,15 @@ export interface AppSettings {
 }
 
 export interface LocalDomAnalysis {
-  strategy: 'platform-fingerprint' | 'mediasession-oracle' | 'semantic-heuristic' | 'none';
+  strategy:
+    | 'repo-connector-match'
+    | 'platform-fingerprint'
+    | 'mediasession-oracle'
+    | 'semantic-heuristic'
+    | 'none';
   platformName?: string;
+  matchedConnectorFile?: string;
+  minedConnectorCount?: number;
   confidence: number;
   reasons: string[];
   playerSelector?: string;
@@ -106,6 +113,7 @@ export interface GeneratedConnectorPayload {
   notes: string;
   source?: 'local' | 'gemini';
   confidence?: number;
+  diagnosis?: string;
 }
 
 export interface AppliedConnectorResult {
@@ -158,6 +166,18 @@ export interface CreatePrResult {
   baseRef: string;
 }
 
+export interface DiagnoseAndFixInput {
+  issue: ConnectorIssue;
+  previousCode: string;
+  previousSummary: string;
+  previousNotes: string;
+  capture: DomCaptureResult;
+  liveTest: LiveSelectorTestResult | null;
+  userHint?: string;
+  connectorRelPath: string;
+  branchName: string;
+}
+
 export interface StudioApi {
   getSettings: () => Promise<AppSettings>;
   saveSettings: (settings: AppSettings) => Promise<AppSettings>;
@@ -181,6 +201,7 @@ export interface StudioApi {
     capture: DomCaptureResult;
     forceGemini?: boolean;
   }) => Promise<AppliedConnectorResult>;
+  diagnoseAndFixConnector: (input: DiagnoseAndFixInput) => Promise<AppliedConnectorResult>;
   saveConnectorEdits: (params: {
     connectorRelPath: string;
     connectorCode: string;
