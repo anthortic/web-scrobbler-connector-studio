@@ -291,25 +291,30 @@ export const CodeDiffPanel: React.FC<CodeDiffPanelProps> = ({
               <div className="text-[10px] text-amber-300 font-medium">
                 Selectors incomplete or not matching — send Analysis details back to AI for diagnosis &amp; fix:
               </div>
-              <div className="flex items-center gap-1.5">
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  if (diagnosing) return;
+                  await onDiagnoseAndFix({
+                    code: draftCode,
+                    liveTest,
+                    userHint: diagnoseHint.trim() || undefined,
+                  });
+                  setDiagnoseHint('');
+                }}
+                className="flex items-center gap-1.5"
+              >
                 <input
                   type="text"
+                  disabled={diagnosing}
                   value={diagnoseHint}
                   onChange={(e) => setDiagnoseHint(e.target.value)}
-                  placeholder="Optional hint (e.g. current Artist - Track)"
-                  className="flex-1 px-2 py-1 rounded bg-slate-900 border border-slate-700 text-[11px] text-slate-200 placeholder:text-slate-600 focus:outline-none focus:border-violet-500"
+                  placeholder="Optional hint (e.g. current Artist - Track) — press Enter"
+                  className="flex-1 px-2 py-1 rounded bg-slate-900 border border-slate-700 text-[11px] text-slate-200 placeholder:text-slate-600 focus:outline-none focus:border-violet-500 disabled:opacity-50"
                 />
                 <button
-                  type="button"
+                  type="submit"
                   disabled={diagnosing}
-                  onClick={async () => {
-                    await onDiagnoseAndFix({
-                      code: draftCode,
-                      liveTest,
-                      userHint: diagnoseHint.trim() || undefined,
-                    });
-                    setDiagnoseHint('');
-                  }}
                   className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded text-[11px] font-semibold bg-violet-600 hover:bg-violet-500 text-white disabled:opacity-50"
                 >
                   {diagnosing ? (
@@ -324,7 +329,13 @@ export const CodeDiffPanel: React.FC<CodeDiffPanelProps> = ({
                     </>
                   )}
                 </button>
-              </div>
+              </form>
+              {diagnosing && (
+                <div className="text-[10px] text-violet-300 flex items-center gap-1.5 animate-pulse">
+                  <Loader2 className="w-3 h-3 animate-spin" />
+                  Sending hint &amp; live DOM to Gemini — waiting for response (see Logs &amp; Output)...
+                </div>
+              )}
             </div>
           )}
 
@@ -503,25 +514,30 @@ export const CodeDiffPanel: React.FC<CodeDiffPanelProps> = ({
               <div className="flex items-center justify-between gap-2">
                 <span className="font-semibold text-violet-300">Send Analysis Back for AI Diagnosis &amp; Fix</span>
               </div>
-              <div className="flex items-center gap-1.5">
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  if (diagnosing) return;
+                  await onDiagnoseAndFix({
+                    code: draftCode,
+                    liveTest,
+                    userHint: diagnoseHint.trim() || undefined,
+                  });
+                  setDiagnoseHint('');
+                }}
+                className="flex items-center gap-1.5"
+              >
                 <input
                   type="text"
+                  disabled={diagnosing}
                   value={diagnoseHint}
                   onChange={(e) => setDiagnoseHint(e.target.value)}
-                  placeholder="Optional hint (e.g. Artist is 'X', Track is 'Y')"
-                  className="flex-1 px-2.5 py-1.5 rounded bg-slate-950 border border-slate-700 text-xs text-slate-200 placeholder:text-slate-600 focus:outline-none focus:border-violet-500"
+                  placeholder="Optional hint (e.g. Artist is 'X', Track is 'Y') — press Enter"
+                  className="flex-1 px-2.5 py-1.5 rounded bg-slate-950 border border-slate-700 text-xs text-slate-200 placeholder:text-slate-600 focus:outline-none focus:border-violet-500 disabled:opacity-50"
                 />
                 <button
-                  type="button"
+                  type="submit"
                   disabled={diagnosing}
-                  onClick={async () => {
-                    await onDiagnoseAndFix({
-                      code: draftCode,
-                      liveTest,
-                      userHint: diagnoseHint.trim() || undefined,
-                    });
-                    setDiagnoseHint('');
-                  }}
                   className="shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded text-xs font-semibold bg-violet-600 hover:bg-violet-500 text-white disabled:opacity-50"
                 >
                   {diagnosing ? (
@@ -536,7 +552,13 @@ export const CodeDiffPanel: React.FC<CodeDiffPanelProps> = ({
                     </>
                   )}
                 </button>
-              </div>
+              </form>
+              {diagnosing && (
+                <div className="text-[11px] text-violet-300 flex items-center gap-1.5 animate-pulse">
+                  <Loader2 className="w-3 h-3 animate-spin" />
+                  Sending hint &amp; live DOM to Gemini — waiting for response (see Logs &amp; Output)...
+                </div>
+              )}
             </div>
 
             {applied.generated.diagnosis && (

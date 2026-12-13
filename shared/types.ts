@@ -202,6 +202,7 @@ export interface StudioApi {
     forceGemini?: boolean;
   }) => Promise<AppliedConnectorResult>;
   diagnoseAndFixConnector: (input: DiagnoseAndFixInput) => Promise<AppliedConnectorResult>;
+  loadExistingConnector: (issueNumber: number) => Promise<AppliedConnectorResult | null>;
   saveConnectorEdits: (params: {
     connectorRelPath: string;
     connectorCode: string;

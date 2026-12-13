@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, session, shell } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, Menu, session, shell } from 'electron';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type {
@@ -31,6 +31,7 @@ import {
   getGitDiff,
   getRepoStatus,
   pushBranchToFork,
+  runGit,
   stageAndCommitConnector,
 } from './services/gitService';
 import {
@@ -86,6 +87,43 @@ function createMainWindow(): void {
   mainWindow.on('closed', () => {
     mainWindow = null;
   });
+}
+
+function buildAppMenu(): void {
+  const isMac = process.platform === 'darwin';
+  const template: Electron.MenuItemConstructorOptions[] = [
+    ...(isMac ? [{ role: 'appMenu' as const }] : []),
+    { role: 'fileMenu' },
+    { role: 'editMenu' },
+    { role: 'viewMenu' },
+    { role: 'windowMenu' },
+    {
+      label: 'Help',
+      role: 'help',
+      submenu: [
+        {
+          label: 'Web Scrobbler Repository',
+          click: () => {
+            void shell.openExternal('https://github.com/web-scrobbler/web-scrobbler');
+          },
+        },
+        {
+          label: 'Connector Studio Releases',
+          click: () => {
+            void shell.openExternal(
+              'https://github.com/anthortic/web-scrobbler-connector-studio/releases'
+            );
+          },
+        },
+        { type: 'separator' },
+        {
+          label: `Version ${app.getVersion()}`,
+          enabled: false,
+        },
+      ],
+    },
+  ];
+  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
 
 function sendBuildLog(event: BuildLogEvent): void {
@@ -247,11 +285,30 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('connector:diagnoseAndFix', async (_e, input: DiagnoseAndFixInput) => {
     const settings = getSettings();
+    const modelName = settings.geminiModel?.trim() || 'gemini-3.8-flash';
+    const startedAt = Date.now();
+
+    sendBuildLog({
+      stream: 'system',
+      text:
+        `[AI Diagnose] Sending to Gemini (${modelName}) | DOM: ${(
+          input.capture.htmlByteLength / 1024
+        ).toFixed(1)} KB | Hint: ${input.userHint ? `"${input.userHint}"` : '(none)'}...\n`,
+      timestamp: new Date().toISOString(),
+    });
+
     const fixed = await diagnoseAndFixConnectorWithGemini({
       apiKey: settings.geminiApiKey,
-      model: settings.geminiModel,
+      model: modelName,
       repoDir: settings.repoDir,
       input,
+    });
+
+    const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(1);
+    sendBuildLog({
+      stream: 'system',
+      text: `[AI Diagnose] Response received from ${modelName} in ${elapsedSec}s — formatting & writing fix...\n`,
+      timestamp: new Date().toISOString(),
     });
 
     // Keep the existing connector filename/slug so we patch in place without leaving orphan files
@@ -281,6 +338,105 @@ function registerIpcHandlers(): void {
       connectorCode,
       connectorsTsDiff,
       generated: fixed,
+    };
+  });
+
+  ipcMain.handle('connector:loadExisting', async (_e, issueNumber: number) => {
+    const work = getWorkStates()[issueNumber];
+    if (!work) return null;
+
+    const { repoDir } = getSettings();
+    const status = await getRepoStatus(repoDir);
+    if (!status.exists) return null;
+
+    let activeBranch = status.currentBranch;
+    let switchedBranch = false;
+
+    if (activeBranch !== work.branchName && status.isClean) {
+      try {
+        await runGit(['checkout', work.branchName], repoDir);
+        activeBranch = work.branchName;
+        switchedBranch = true;
+      } catch {
+        // Branch may not exist locally; fall back to reading disk/git show below
+      }
+    }
+
+    const connectorAbsPath = path.join(repoDir, work.connectorRelPath);
+    let connectorCode: string | null = null;
+
+    if (activeBranch === work.branchName) {
+      try {
+        connectorCode = await fs.readFile(connectorAbsPath, 'utf8');
+      } catch {
+        // fall through
+      }
+    }
+
+    if (connectorCode === null) {
+      try {
+        const { stdout } = await runGit(
+          ['show', `${work.branchName}:${work.connectorRelPath}`],
+          repoDir
+        );
+        connectorCode = stdout ? stdout + '\n' : null;
+      } catch {
+        // Draft may be uncommitted on disk
+        try {
+          connectorCode = await fs.readFile(connectorAbsPath, 'utf8');
+        } catch {
+          return null;
+        }
+      }
+    }
+
+    if (connectorCode === null) return null;
+
+    let connectorsTsDiff = '';
+    if (activeBranch === work.branchName) {
+      connectorsTsDiff = await getGitDiff(repoDir, 'src/core/connectors.ts').catch(() => '');
+    }
+    if (!connectorsTsDiff) {
+      try {
+        const { stdout } = await runGit(
+          ['diff', `upstream/${status.defaultBranch}...${work.branchName}`, '--', 'src/core/connectors.ts'],
+          repoDir
+        );
+        connectorsTsDiff = stdout;
+      } catch {
+        connectorsTsDiff = '';
+      }
+    }
+
+    const dirtyWarning =
+      activeBranch !== work.branchName && !status.isClean
+        ? `Note: Your repo currently has uncommitted changes on branch "${activeBranch}", so this preview was loaded read-only from "${work.branchName}". Commit or stash changes on "${activeBranch}" before saving edits here.`
+        : `Loaded saved ${work.status} work from ${work.connectorRelPath} (branch ${work.branchName}).`;
+
+    if (switchedBranch) {
+      sendBuildLog({
+        stream: 'system',
+        text: `[OK] Checked out saved branch ${work.branchName} (${work.connectorRelPath})\n`,
+        timestamp: new Date().toISOString(),
+      });
+    }
+
+    return {
+      branchName: work.branchName,
+      connectorRelPath: work.connectorRelPath,
+      connectorAbsPath,
+      connectorCode,
+      connectorsTsDiff,
+      generated: {
+        siteSlug: work.siteSlug,
+        label: work.label,
+        id: work.siteSlug.replace(/-/g, ''),
+        matches: [],
+        connectorCode,
+        connectorsTsEntry: '',
+        detectedSelectorsSummary: `Resumed ${work.status} connector for ${work.label} (${work.connectorRelPath}).`,
+        notes: dirtyWarning,
+      },
     };
   });
 
@@ -394,6 +550,7 @@ function registerIpcHandlers(): void {
 }
 
 app.whenReady().then(() => {
+  buildAppMenu();
   registerIpcHandlers();
   createMainWindow();
 

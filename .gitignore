@@ -8,3 +8,5 @@ setup.mjs
 *.log
 
 fix-ci.mjs
+
+.release-notes.json

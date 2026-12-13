@@ -16,6 +16,8 @@ interface WebviewPaneProps {
   targetUrl: string;
   onUrlChange: (url: string) => void;
   analyzing: boolean;
+  analyzeStatus?: string | null;
+  isRetrying?: boolean;
   onAnalyze: (webContentsId: number) => void;
   onWebviewIdChange?: (webContentsId: number | null) => void;
 }
@@ -32,6 +34,8 @@ export const WebviewPane: React.FC<WebviewPaneProps> = ({
   targetUrl,
   onUrlChange,
   analyzing,
+  analyzeStatus,
+  isRetrying,
   onAnalyze,
   onWebviewIdChange,
 }) => {
@@ -154,13 +158,19 @@ export const WebviewPane: React.FC<WebviewPaneProps> = ({
 
         <button
           onClick={handleAnalyzeClick}
-          disabled={!selectedIssue || !isReady || analyzing}
-          className="shrink-0 inline-flex items-center gap-2 px-3.5 py-2 rounded-md text-xs font-semibold bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-500 hover:to-violet-500 text-white shadow-sm disabled:opacity-40 disabled:cursor-not-allowed transition"
+          disabled={!selectedIssue || !isReady || analyzing || Boolean(isRetrying)}
+          className={`shrink-0 inline-flex items-center gap-2 px-3.5 py-2 rounded-md text-xs font-semibold bg-gradient-to-r text-white shadow-sm transition ${
+            isRetrying
+              ? 'from-amber-600 to-violet-600 opacity-95 cursor-wait'
+              : analyzing
+                ? 'from-indigo-600 to-violet-600 opacity-90 cursor-wait'
+                : 'from-indigo-600 to-violet-600 hover:from-indigo-500 hover:to-violet-500 disabled:opacity-40 disabled:cursor-not-allowed'
+          }`}
         >
-          {analyzing ? (
+          {analyzing || isRetrying ? (
             <>
               <Loader2 className="w-4 h-4 animate-spin" />
-              Analyzing DOM &amp; Generating...
+              {analyzeStatus || (isRetrying ? 'AI retry...' : 'Generating...')}
             </>
           ) : (
             <>

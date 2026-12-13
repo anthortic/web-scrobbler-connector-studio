@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   AppliedConnectorResult,
   AppSettings,
@@ -39,6 +39,7 @@ export default function App() {
   const [selectedIssue, setSelectedIssue] = useState<ConnectorIssue | null>(null);
   const [targetUrl, setTargetUrl] = useState('');
   const [activeWebviewId, setActiveWebviewId] = useState<number | null>(null);
+  const selectedIssueNumRef = useRef<number | null>(null);
 
   const [workStates, setWorkStates] = useState<Record<number, IssueWorkState>>({});
   const [analyzing, setAnalyzing] = useState(false);
@@ -46,6 +47,7 @@ export default function App() {
   const [applied, setApplied] = useState<AppliedConnectorResult | null>(null);
   const [committing, setCommitting] = useState(false);
   const [diagnosing, setDiagnosing] = useState(false);
+  const [analyzeStatus, setAnalyzeStatus] = useState<string | null>(null);
 
   const [terminalOpen, setTerminalOpen] = useState(false);
   const [logs, setLogs] = useState<BuildLogEvent[]>([]);
@@ -143,10 +145,27 @@ export default function App() {
   };
 
   const handleSelectIssue = (issue: ConnectorIssue) => {
+    selectedIssueNumRef.current = issue.number;
     setSelectedIssue(issue);
     setTargetUrl(issue.extractedUrl || '');
     setApplied(null);
     setLastCapture(null);
+
+    if (workStates[issue.number]) {
+      void (async () => {
+        try {
+          const existing = await window.studioApi.loadExistingConnector(issue.number);
+          if (selectedIssueNumRef.current !== issue.number) return;
+          if (existing) {
+            setApplied(existing);
+            const nextStatus = await window.studioApi.getRepoStatus();
+            setRepoStatus(nextStatus);
+          }
+        } catch (err: unknown) {
+          showToast('error', (err as Error).message);
+        }
+      })();
+    }
   };
 
   const handleTestLive = useCallback(
@@ -181,6 +200,7 @@ export default function App() {
     forceGemini = false,
     webContentsIdForCheck?: number
   ) => {
+    setAnalyzeStatus(forceGemini ? 'AI retry...' : 'Generating...');
     let result = await window.studioApi.generateAndApplyConnector({
       issue,
       capture,
@@ -205,6 +225,7 @@ export default function App() {
 
     if (canAutoDiagnose && wcId !== null) {
       try {
+        setAnalyzeStatus('Testing live...');
         const liveCheck = await window.studioApi.testSelectorsLive({
           webContentsId: wcId,
           connectorCode: result.connectorCode,
@@ -215,6 +236,7 @@ export default function App() {
 
         if (missedTarget) {
           setDiagnosing(true);
+          setAnalyzeStatus('AI retry...');
           setTerminalOpen(true);
           appendSystemLog(
             `[Auto-Diagnose] Live check missed target (player=${liveCheck.playerFound}, artist=${liveCheck.artist || 'none'}, track=${liveCheck.track || 'none'}) — sending Analysis pane details back to AI for diagnosis & fix...`
@@ -263,9 +285,13 @@ export default function App() {
   }) => {
     if (!selectedIssue || !applied) return;
     setDiagnosing(true);
+    setAnalyzeStatus('AI retry...');
     setTerminalOpen(true);
-    appendSystemLog('--- Sending Analysis pane details & live check results to AI for Diagnosis & Fix ---');
+    appendSystemLog(
+      `--- AI Diagnosis & Fix (#${selectedIssue.number})${params.userHint ? ` | Hint: "${params.userHint}"` : ''} ---`
+    );
     try {
+      appendSystemLog('[AI Diagnose] Capturing fresh live DOM snapshot...');
       const freshCapture =
         activeWebviewId !== null
           ? await window.studioApi.captureWebviewDom(activeWebviewId).catch(() => lastCapture)
@@ -291,11 +317,36 @@ export default function App() {
       setApplied(fixed);
       const nextStatus = await window.studioApi.getRepoStatus();
       setRepoStatus(nextStatus);
+
+      if (activeWebviewId !== null) {
+        const postCheck = await window.studioApi
+          .testSelectorsLive({
+            webContentsId: activeWebviewId,
+            connectorCode: fixed.connectorCode,
+          })
+          .catch(() => null);
+        if (postCheck) {
+          const playLabel =
+            postCheck.isPlaying === true
+              ? 'Playing'
+              : postCheck.isPlaying === false
+                ? 'Paused'
+                : 'Unknown';
+          appendSystemLog(
+            `[OK] Post-fix live check: Player=${postCheck.playerFound ? 'OK' : 'MISSING'} | Artist="${postCheck.artist || '—'}" | Track="${postCheck.track || '—'}" | State=${playLabel}`
+          );
+          if (postCheck.warnings.length > 0) {
+            appendSystemLog(`[AI Diagnose] Remaining warnings: ${postCheck.warnings.join(' · ')}`);
+          }
+        }
+      }
+
       showToast('info', `Diagnosis & fix applied to ${fixed.connectorRelPath}.`);
     } catch (err: unknown) {
       showToast('error', (err as Error).message);
     } finally {
       setDiagnosing(false);
+      setAnalyzeStatus(null);
     }
   };
 
@@ -307,6 +358,7 @@ export default function App() {
     }
 
     setAnalyzing(true);
+    setAnalyzeStatus('Scanning page...');
     try {
       const capture = await window.studioApi.captureWebviewDom(webContentsId);
       setLastCapture(capture);
@@ -315,12 +367,14 @@ export default function App() {
       showToast('error', (err as Error).message);
     } finally {
       setAnalyzing(false);
+      setAnalyzeStatus(null);
     }
   };
 
   const handleRetryWithGemini = async () => {
     if (!selectedIssue || !lastCapture) return;
     setAnalyzing(true);
+    setAnalyzeStatus('AI retry...');
     setTerminalOpen(true);
     appendSystemLog('--- Retrying analysis with Gemini API failsafe ---');
     try {
@@ -329,6 +383,7 @@ export default function App() {
       showToast('error', (err as Error).message);
     } finally {
       setAnalyzing(false);
+      setAnalyzeStatus(null);
     }
   };
 
@@ -462,6 +517,8 @@ export default function App() {
           targetUrl={targetUrl}
           onUrlChange={setTargetUrl}
           analyzing={analyzing}
+          analyzeStatus={analyzeStatus}
+          isRetrying={diagnosing}
           onAnalyze={handleAnalyzeAndGenerate}
           onWebviewIdChange={setActiveWebviewId}
         />

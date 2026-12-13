@@ -18,6 +18,7 @@ const studioApi: StudioApi = {
   testSelectorsLive: (params) => ipcRenderer.invoke('dom:testSelectors', params),
   generateAndApplyConnector: (params) => ipcRenderer.invoke('connector:generateAndApply', params),
   diagnoseAndFixConnector: (input) => ipcRenderer.invoke('connector:diagnoseAndFix', input),
+  loadExistingConnector: (issueNumber) => ipcRenderer.invoke('connector:loadExisting', issueNumber),
   saveConnectorEdits: (params) => ipcRenderer.invoke('connector:saveEdits', params),
   getCurrentDiff: () => ipcRenderer.invoke('git:diff'),
 
