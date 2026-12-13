@@ -6,3 +6,5 @@ patch*.mjs
 prep-release.mjs
 setup.mjs
 *.log
+
+fix-ci.mjs

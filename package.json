@@ -11,8 +11,8 @@
     "start": "npm run build && electron .",
     "dist": "npm run build && electron-builder",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.electron.json --noEmit",
-    "dist:win": "npm run build && electron-builder --win",
-    "dist:linux": "npm run build && electron-builder --linux"
+    "dist:win": "npm run build && electron-builder --win --publish never",
+    "dist:linux": "npm run build && electron-builder --linux --publish never"
   },
   "build": {
     "appId": "com.webscrobbler.connector-studio",
@@ -61,7 +61,8 @@
             "x64"
           ]
         }
-      ]
+      ],
+      "maintainer": "anthortic <anthortic@users.noreply.github.com>"
     },
     "mac": {
       "target": [
@@ -91,5 +92,8 @@
     "typescript": "^5.7.2",
     "vite": "^6.0.5",
     "wait-on": "^8.0.1"
-  }
+  },
+  "author": "anthortic <anthortic@users.noreply.github.com>",
+  "homepage": "https://github.com/anthortic/web-scrobbler-connector-studio",
+  "license": "MIT"
 }
