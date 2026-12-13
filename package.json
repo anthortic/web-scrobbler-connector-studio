@@ -1,6 +1,6 @@
 {
   "name": "web-scrobbler-connector-studio",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Desktop workbench for resolving web-scrobbler connector requests end-to-end",
   "main": "dist-electron/electron/main.js",
   "scripts": {
