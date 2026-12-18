@@ -5,6 +5,7 @@ import type {
   BuildLogEvent,
   ConnectorIssue,
   DomCaptureResult,
+  ExistingConnectorInfo,
   IssueWorkState,
   LiveSelectorTestResult,
   RepoStatus,
@@ -44,6 +45,7 @@ export default function App() {
   const [workStates, setWorkStates] = useState<Record<number, IssueWorkState>>({});
   const [analyzing, setAnalyzing] = useState(false);
   const [lastCapture, setLastCapture] = useState<DomCaptureResult | null>(null);
+  const [existingConnector, setExistingConnector] = useState<ExistingConnectorInfo | null>(null);
   const [applied, setApplied] = useState<AppliedConnectorResult | null>(null);
   const [committing, setCommitting] = useState(false);
   const [diagnosing, setDiagnosing] = useState(false);
@@ -143,6 +145,25 @@ export default function App() {
       setFetchingIssues(false);
     }
   };
+
+  useEffect(() => {
+    if (!targetUrl || !repoStatus?.exists) {
+      setExistingConnector(null);
+      return;
+    }
+    let cancelled = false;
+    void window.studioApi
+      .detectExistingConnector(targetUrl)
+      .then((found) => {
+        if (!cancelled) setExistingConnector(found);
+      })
+      .catch(() => {
+        if (!cancelled) setExistingConnector(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [targetUrl, repoStatus?.exists]);
 
   const handleSelectIssue = (issue: ConnectorIssue) => {
     selectedIssueNumRef.current = issue.number;
@@ -255,6 +276,7 @@ export default function App() {
             liveTest: liveCheck,
             connectorRelPath: result.connectorRelPath,
             branchName: result.branchName,
+            mode: result.mode,
           });
           setApplied(result);
           showToast('info', `Auto-diagnosed and updated ${result.connectorRelPath}.`);
@@ -312,6 +334,7 @@ export default function App() {
         userHint: params.userHint,
         connectorRelPath: applied.connectorRelPath,
         branchName: applied.branchName,
+        mode: applied.mode,
       });
 
       setApplied(fixed);
@@ -389,16 +412,38 @@ export default function App() {
 
   const handleSaveConnectorEdits = async (connectorCode: string) => {
     if (!applied) return;
-    const { connectorsTsDiff } = await window.studioApi.saveConnectorEdits({
-      connectorRelPath: applied.connectorRelPath,
-      connectorCode,
-    });
+    const { connectorsTsDiff, connectorDiff, destructiveWarning } =
+      await window.studioApi.saveConnectorEdits({
+        connectorRelPath: applied.connectorRelPath,
+        connectorCode,
+      });
     setApplied({
       ...applied,
       connectorCode,
+      connectorDiff,
       connectorsTsDiff,
+      destructiveWarning,
     });
     showToast('info', `Saved changes to ${applied.connectorRelPath}.`);
+  };
+
+  const handleRevertFile = async () => {
+    if (!applied) return;
+    try {
+      const reverted = await window.studioApi.revertConnectorFile(applied.connectorRelPath);
+      setApplied({
+        ...applied,
+        connectorCode: reverted.connectorCode,
+        connectorDiff: reverted.connectorDiff,
+        connectorsTsDiff: reverted.connectorsTsDiff,
+        destructiveWarning: reverted.destructiveWarning,
+      });
+      const nextStatus = await window.studioApi.getRepoStatus();
+      setRepoStatus(nextStatus);
+      showToast('info', `Reverted ${applied.connectorRelPath} to upstream/master.`);
+    } catch (err: unknown) {
+      showToast('error', (err as Error).message);
+    }
   };
 
   const handleCommitFix = async () => {
@@ -413,6 +458,7 @@ export default function App() {
         label: applied.generated.label,
         branchName: applied.branchName,
         connectorRelPath: applied.connectorRelPath,
+        mode: applied.mode,
       });
       const [nextStatus, nextStates] = await Promise.all([
         window.studioApi.getRepoStatus(),
@@ -441,6 +487,7 @@ export default function App() {
     branchName: string;
     title: string;
     body: string;
+    mode?: 'new' | 'update';
   }) => {
     setTerminalOpen(true);
     appendSystemLog(`--- Pushing ${input.branchName} & Opening Pull Request ---`);
@@ -519,6 +566,7 @@ export default function App() {
           analyzing={analyzing}
           analyzeStatus={analyzeStatus}
           isRetrying={diagnosing}
+          existingConnector={existingConnector}
           onAnalyze={handleAnalyzeAndGenerate}
           onWebviewIdChange={setActiveWebviewId}
         />
@@ -534,6 +582,7 @@ export default function App() {
           onSaveEdits={handleSaveConnectorEdits}
           onRetryWithGemini={handleRetryWithGemini}
           onDiagnoseAndFix={handleDiagnoseAndFix}
+          onRevertFile={handleRevertFile}
           onTestLive={handleTestLive}
           onTrackChange={handleTrackChange}
           onCommitFix={handleCommitFix}

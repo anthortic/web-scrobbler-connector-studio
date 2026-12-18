@@ -114,7 +114,15 @@ export const IssueQueue: React.FC<IssueQueueProps> = ({
                       </span>
                     )}
                     {work?.status === 'pr_opened' && (
-                      <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-purple-500/15 text-purple-300 text-[10px]">
+                      <span
+                        onClick={(e) => {
+                          if (!work.prUrl) return;
+                          e.stopPropagation();
+                          window.studioApi.openExternal(work.prUrl);
+                        }}
+                        title={work.prUrl ? `Open PR #${work.prNumber} on GitHub` : undefined}
+                        className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-purple-500/15 hover:bg-purple-500/30 text-purple-300 text-[10px]"
+                      >
                         <GitPullRequest className="w-2.5 h-2.5" /> PR #{work.prNumber}
                       </span>
                     )}
@@ -147,8 +155,13 @@ export const IssueQueue: React.FC<IssueQueueProps> = ({
                     <ExternalLink className="w-3 h-3" />
                   </span>
                 </div>
-                <div className="mt-1 text-[10px] text-slate-600">
-                  Created {new Date(issue.createdAt).toLocaleDateString()}
+                <div className="mt-1 flex items-center justify-between gap-2 text-[10px] text-slate-600">
+                  <span>Created {new Date(issue.createdAt).toLocaleDateString()}</span>
+                  {work?.branchName && (
+                    <span className="font-mono text-slate-500 truncate" title={work.branchName}>
+                      {work.branchName}
+                    </span>
+                  )}
                 </div>
               </button>
             );

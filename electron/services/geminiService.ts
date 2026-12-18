@@ -7,6 +7,7 @@ import type {
   DomCaptureResult,
   GeneratedConnectorPayload,
 } from '../../shared/types';
+import type { ExistingConnectorMatch } from './existingConnectorService';
 
 async function loadRepoFewShotContext(repoDir: string): Promise<{
   connectorsTsSnippet: string;
@@ -219,6 +220,9 @@ export async function diagnoseAndFixConnectorWithGemini(params: {
     input.capture.sanitizedHtml,
     '',
     'Instructions:',
+    input.mode === 'update'
+      ? 'CRITICAL: This is an UPDATE to an existing connector. Preserve ALL existing players, guards (isStateChangeAllowed, onReady, onStateChanged, filters), helper functions, and selectors. Only fix/add support for the newly observed player.'
+      : '',
     '1. Verify EVERY CSS selector you output actually exists verbatim in the Fresh Sanitized DOM Snapshot above.',
     '2. If artist and track appear together in one element (e.g. "Artist - Track"), use Connector.artistTrackSelector (or custom Connector.getArtist / Connector.getTrack if custom splitting is needed).',
     '3. If a single button toggles class/attribute instead of hiding/showing separate play/pause buttons, use Connector.isPlaying = () => ... or inspect the <audio> element.',
@@ -278,4 +282,109 @@ export async function diagnoseAndFixConnectorWithGemini(params: {
   parsed.source = 'gemini';
 
   return parsed;
+}
+
+export async function updateExistingConnectorWithGemini(params: {
+  apiKey: string;
+  model: string;
+  repoDir: string;
+  issue: ConnectorIssue;
+  capture: DomCaptureResult;
+  existing: ExistingConnectorMatch;
+}): Promise<GeneratedConnectorPayload & { additionalMatches?: string[] }> {
+  if (!params.apiKey.trim()) {
+    throw new Error(
+      `Existing connector "${params.existing.connectorRelPath}" detected. A Gemini API Key is required in Settings to safely merge support for this player without overwriting existing players.`
+    );
+  }
+
+  const { existing, capture, issue } = params;
+
+  const updateSystemInstruction = [
+    SYSTEM_INSTRUCTION,
+    '',
+    'CRITICAL ADDITIVE UPDATE RULES (STRICTLY ENFORCED):',
+    '1. You are UPDATING an existing connector that ALREADY supports one or more players on this site.',
+    '2. You MUST preserve 100% of existing players, helper functions, conditional branches, default-metadata guards (isStateChangeAllowed), lifecycle hooks (onReady, onStateChanged), filters, and selectors.',
+    '3. NEVER delete, simplify, or replace existing player logic with a single-player connector.',
+    '4. Integrate support for the newly observed player additively alongside existing players.',
+    '5. Only return patterns in additionalMatches if the live URL is not already matched by existing matches[].',
+  ].join('\n');
+
+  const userPrompt = [
+    '## Task: Additively Update an Existing Web Scrobbler Connector',
+    'Preserve ALL existing players, guards, and logic in the existing connector file while adding support for the new player/page captured below.',
+    '',
+    '## GitHub Issue',
+    '- Issue: #' + issue.number,
+    '- Title: ' + issue.title,
+    '- All Extracted URLs: ' + JSON.stringify(issue.extractedUrls || [issue.extractedUrl].filter(Boolean)),
+    '- Description:\n' + issue.body.slice(0, 1800),
+    '',
+    '## Existing Connector File: ' + existing.connectorRelPath + ' (MUST PRESERVE ALL EXISTING LOGIC)',
+    existing.existingCode,
+    '',
+    '## Existing src/core/connectors.ts Entry',
+    existing.existingRegistryEntry,
+    '- URL already matched by existing matches[]: ' + String(existing.urlAlreadyMatched),
+    '',
+    '## Live Playback Capture of the New / Unhandled Player',
+    '- URL: ' + capture.url,
+    '- Document Title: ' + capture.title,
+    '- MediaSession Metadata: ' + JSON.stringify(capture.mediaSession, null, 2),
+    '- Media Elements: ' + JSON.stringify(capture.mediaElements, null, 2),
+    '- Local Analyzer Hints (READ-ONLY hints from this single page): ' +
+      JSON.stringify(capture.localAnalysis ?? null, null, 2),
+    '',
+    '## Captured Sanitized DOM Snapshot (while music is playing)',
+    capture.sanitizedHtml,
+    '',
+    'Return the complete updated TypeScript file with ALL existing players and guards preserved plus additive support for this new player.',
+  ].join('\n');
+
+  const ai = new GoogleGenAI({ apiKey: params.apiKey.trim() });
+  const response = await ai.models.generateContent({
+    model: params.model.trim() || 'gemini-3.8-flash',
+    contents: userPrompt,
+    config: {
+      systemInstruction: updateSystemInstruction,
+      temperature: 0.1,
+      responseMimeType: 'application/json',
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          connectorCode: { type: Type.STRING },
+          additionalMatches: { type: Type.ARRAY, items: { type: Type.STRING } },
+          detectedSelectorsSummary: { type: Type.STRING },
+          notes: { type: Type.STRING },
+        },
+        required: ['connectorCode', 'additionalMatches', 'detectedSelectorsSummary', 'notes'],
+      },
+    },
+  });
+
+  const text = response.text;
+  if (!text) {
+    throw new Error('Gemini returned an empty response while updating existing connector.');
+  }
+
+  const parsed = JSON.parse(text) as {
+    connectorCode: string;
+    additionalMatches: string[];
+    detectedSelectorsSummary: string;
+    notes: string;
+  };
+
+  return {
+    siteSlug: existing.siteSlug,
+    label: existing.label,
+    id: existing.id,
+    matches: [...existing.matches, ...(parsed.additionalMatches || [])],
+    additionalMatches: parsed.additionalMatches || [],
+    connectorCode: parsed.connectorCode,
+    connectorsTsEntry: existing.existingRegistryEntry,
+    detectedSelectorsSummary: parsed.detectedSelectorsSummary,
+    notes: parsed.notes,
+    source: 'gemini',
+  };
 }

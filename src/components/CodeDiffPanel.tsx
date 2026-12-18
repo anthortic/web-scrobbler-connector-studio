@@ -11,6 +11,8 @@ import {
   Radio,
   RefreshCw,
   Wrench,
+  AlertTriangle,
+  RotateCcw,
 } from 'lucide-react';
 import type {
   AppliedConnectorResult,
@@ -41,6 +43,7 @@ interface CodeDiffPanelProps {
     liveTest: LiveSelectorTestResult | null;
     userHint?: string;
   }) => Promise<void>;
+  onRevertFile: () => Promise<void>;
   onTestLive: (code: string) => Promise<LiveSelectorTestResult | null>;
   onTrackChange: (res: LiveSelectorTestResult) => void;
   onCommitFix: () => void;
@@ -57,11 +60,14 @@ export const CodeDiffPanel: React.FC<CodeDiffPanelProps> = ({
   onSaveEdits,
   onRetryWithGemini,
   onDiagnoseAndFix,
+  onRevertFile,
   onTestLive,
   onTrackChange,
   onCommitFix,
 }) => {
-  const [tab, setTab] = useState<'code' | 'diff' | 'capture'>('code');
+  const [tab, setTab] = useState<'code' | 'connectorDiff' | 'diff' | 'capture'>('code');
+  const [ackDestructive, setAckDestructive] = useState(false);
+  const [reverting, setReverting] = useState(false);
   const [draftCode, setDraftCode] = useState('');
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -92,6 +98,7 @@ export const CodeDiffPanel: React.FC<CodeDiffPanelProps> = ({
     setLastCheckedAt(null);
     setTrackHistory([]);
     lastTrackKeyRef.current = '';
+    setAckDestructive(false);
     setConfirmedCheck(workState?.status === 'committed' || workState?.status === 'pr_opened');
   }, [applied, workState?.status]);
 
@@ -400,6 +407,11 @@ export const CodeDiffPanel: React.FC<CodeDiffPanelProps> = ({
             <div className="flex items-center gap-1.5 text-[11px] text-emerald-400 font-mono truncate">
               <GitBranch className="w-3 h-3 shrink-0" />
               <span className="truncate">{applied.branchName}</span>
+              {applied.mode === 'update' && (
+                <span className="shrink-0 px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-300 font-sans text-[10px] font-medium">
+                  Update
+                </span>
+              )}
               {applied.generated.source === 'local' ? (
                 <span className="shrink-0 px-1.5 py-0.5 rounded bg-cyan-500/15 text-cyan-300 font-sans text-[10px] font-medium">
                   Local {applied.generated.confidence ?? ''}%
@@ -451,6 +463,17 @@ export const CodeDiffPanel: React.FC<CodeDiffPanelProps> = ({
             Connector .ts
           </button>
           <button
+            onClick={() => setTab('connectorDiff')}
+            className={`flex-1 inline-flex items-center justify-center gap-1 py-1 rounded text-xs font-medium transition ${
+              tab === 'connectorDiff'
+                ? 'bg-slate-800 text-slate-100'
+                : 'text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <GitCompare className="w-3.5 h-3.5" />
+            File Diff
+          </button>
+          <button
             onClick={() => setTab('diff')}
             className={`flex-1 inline-flex items-center justify-center gap-1 py-1 rounded text-xs font-medium transition ${
               tab === 'diff'
@@ -459,7 +482,7 @@ export const CodeDiffPanel: React.FC<CodeDiffPanelProps> = ({
             }`}
           >
             <GitCompare className="w-3.5 h-3.5" />
-            connectors.ts Diff
+            Registry
           </button>
           <button
             onClick={() => setTab('capture')}
@@ -475,6 +498,47 @@ export const CodeDiffPanel: React.FC<CodeDiffPanelProps> = ({
         </div>
       </div>
 
+      {applied.destructiveWarning?.isDestructive && (
+        <div className="px-3 py-2 border-b border-rose-800 bg-rose-950/75 text-[11px] text-rose-100 space-y-1.5 shrink-0">
+          <div className="flex items-start gap-2">
+            <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+            <div className="min-w-0">
+              <div className="font-semibold text-rose-300">
+                Warning: Existing Connector Logic Was Deleted
+              </div>
+              <p className="text-rose-200/90 leading-snug">
+                {applied.destructiveWarning.summary}
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center justify-between gap-2 pl-6">
+            <button
+              type="button"
+              onClick={() => setTab('connectorDiff')}
+              className="text-rose-200 underline hover:text-white"
+            >
+              Inspect File Diff
+            </button>
+            <button
+              type="button"
+              disabled={reverting}
+              onClick={async () => {
+                setReverting(true);
+                try {
+                  await onRevertFile();
+                } finally {
+                  setReverting(false);
+                }
+              }}
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-rose-900 hover:bg-rose-800 border border-rose-700 text-rose-100 font-medium disabled:opacity-50"
+            >
+              <RotateCcw className="w-3 h-3" />
+              {reverting ? 'Reverting...' : 'Revert to upstream'}
+            </button>
+          </div>
+        </div>
+      )}
+
       <div className="flex-1 min-h-0 overflow-hidden flex flex-col">
         {tab === 'code' && (
           <textarea
@@ -486,6 +550,26 @@ export const CodeDiffPanel: React.FC<CodeDiffPanelProps> = ({
             spellCheck={false}
             className="flex-1 w-full p-3 bg-slate-950 text-slate-200 font-mono text-xs leading-relaxed resize-none focus:outline-none"
           />
+        )}
+
+        {tab === 'connectorDiff' && (
+          <pre className="flex-1 overflow-auto p-3 bg-slate-950 font-mono text-xs leading-relaxed">
+            {(applied.connectorDiff || 'No diff against upstream/master (new untracked file).')
+              .split('\n')
+              .map((line, i) => {
+                let color = 'text-slate-300';
+                if (line.startsWith('+') && !line.startsWith('+++'))
+                  color = 'text-emerald-400 bg-emerald-950/40';
+                else if (line.startsWith('-') && !line.startsWith('---'))
+                  color = 'text-rose-400 bg-rose-950/40';
+                else if (line.startsWith('@@')) color = 'text-cyan-400';
+                return (
+                  <div key={i} className={color}>
+                    {line}
+                  </div>
+                );
+              })}
+          </pre>
         )}
 
         {tab === 'diff' && (
@@ -621,9 +705,30 @@ export const CodeDiffPanel: React.FC<CodeDiffPanelProps> = ({
           </span>
         </button>
 
+        {applied.destructiveWarning?.isDestructive && !alreadyCommitted && (
+          <button
+            type="button"
+            onClick={() => setAckDestructive((v) => !v)}
+            className="w-full flex items-center gap-2 text-left text-[11px] text-rose-300 hover:text-rose-200"
+          >
+            {ackDestructive ? (
+              <CheckSquare className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+            ) : (
+              <Square className="w-3.5 h-3.5 text-rose-500 shrink-0" />
+            )}
+            <span>I inspected File Diff and confirm the deletions are intentional</span>
+          </button>
+        )}
+
         <button
           onClick={onCommitFix}
-          disabled={!confirmedCheck || committing || alreadyCommitted || dirty}
+          disabled={
+            !confirmedCheck ||
+            committing ||
+            alreadyCommitted ||
+            dirty ||
+            (Boolean(applied.destructiveWarning?.isDestructive) && !ackDestructive)
+          }
           className="w-full py-2 rounded-md text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-center gap-1.5 transition"
         >
           {committing ? (
@@ -636,7 +741,7 @@ export const CodeDiffPanel: React.FC<CodeDiffPanelProps> = ({
           ) : dirty ? (
             'Save code edits before committing'
           ) : (
-            `Stage & Commit: Add ${applied.generated.label} connector`
+            `Stage & Commit: ${applied.mode === 'update' ? 'Update' : 'Add'} ${applied.generated.label} connector`
           )}
         </button>
       </div>

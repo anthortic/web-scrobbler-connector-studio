@@ -42,8 +42,19 @@ const IGNORED_DOMAINS = [
 
 const IGNORED_EXTENSIONS = /\.(png|jpe?g|gif|webp|svg|ico|pdf|zip|mp4|mov)(\?.*)?$/i;
 
-export function extractTargetUrl(title: string, body: string): string | null {
+export function extractAllTargetUrls(title: string, body: string): string[] {
   const combined = `${title}\n${body}`;
+  const found: string[] = [];
+  const seen = new Set<string>();
+
+  const addUnique = (urlStr: string) => {
+    const norm = urlStr.replace(/\/+$/, '');
+    if (!seen.has(norm)) {
+      seen.add(norm);
+      found.push(urlStr);
+    }
+  };
+
   const urlRegex = /https?:\/\/[^\s<>"'`)\]]+/gi;
   const matches = combined.match(urlRegex) || [];
 
@@ -52,13 +63,9 @@ export function extractTargetUrl(title: string, body: string): string | null {
     try {
       const parsed = new URL(cleaned);
       const host = parsed.hostname.toLowerCase();
-      if (IGNORED_DOMAINS.some((d) => host === d || host.endsWith(`.${d}`))) {
-        continue;
-      }
-      if (IGNORED_EXTENSIONS.test(parsed.pathname)) {
-        continue;
-      }
-      return parsed.toString();
+      if (IGNORED_DOMAINS.some((d) => host === d || host.endsWith(`.${d}`))) continue;
+      if (IGNORED_EXTENSIONS.test(parsed.pathname)) continue;
+      addUnique(parsed.toString());
     } catch {
       // ignore malformed URL
     }
@@ -72,10 +79,14 @@ export function extractTargetUrl(title: string, body: string): string | null {
     const lower = cleaned.toLowerCase();
     if (IGNORED_DOMAINS.some((d) => lower.includes(d))) continue;
     if (IGNORED_EXTENSIONS.test(lower)) continue;
-    return `https://${cleaned}`;
+    addUnique(`https://${cleaned}`);
   }
 
-  return null;
+  return found;
+}
+
+export function extractTargetUrl(title: string, body: string): string | null {
+  return extractAllTargetUrls(title, body)[0] ?? null;
 }
 
 function parseNextLink(linkHeader: string | null): string | null {
@@ -108,6 +119,7 @@ export async function fetchConnectorRequestIssues(token: string): Promise<Connec
       if (item.pull_request) continue;
 
       const body = item.body ?? '';
+      const urls = extractAllTargetUrls(item.title, body);
       results.push({
         id: item.id,
         number: item.number,
@@ -119,7 +131,8 @@ export async function fetchConnectorRequestIssues(token: string): Promise<Connec
         labels: item.labels
           .map((l) => (typeof l === 'string' ? l : l.name || ''))
           .filter(Boolean),
-        extractedUrl: extractTargetUrl(item.title, body),
+        extractedUrl: urls[0] ?? null,
+        extractedUrls: urls,
         userLogin: item.user?.login ?? 'unknown',
       });
     }
@@ -195,6 +208,7 @@ export async function openPullRequest(params: {
   baseBranch: string;
   title: string;
   body: string;
+  mode?: 'new' | 'update';
 }): Promise<CreatePrResult> {
   const headRef = `${params.forkOwner}:${params.branchName}`;
   const res = await fetch(`${API_BASE}/repos/${UPSTREAM_OWNER}/${UPSTREAM_REPO}/pulls`, {
@@ -229,7 +243,12 @@ export async function openPullRequest(params: {
           ...buildHeaders(params.token),
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ labels: ['minor-change', 'new-connector'] }),
+        body: JSON.stringify({
+          labels:
+            params.mode === 'update'
+              ? ['patch-change', 'fixed-connector']
+              : ['minor-change', 'new-connector'],
+        }),
       }
     );
   } catch {

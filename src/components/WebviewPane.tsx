@@ -8,7 +8,7 @@ import {
   Loader2,
   Music,
 } from 'lucide-react';
-import type { ConnectorIssue } from '../../shared/types';
+import type { ConnectorIssue, ExistingConnectorInfo } from '../../shared/types';
 import type { ElectronWebviewElement } from '../vite-env';
 
 interface WebviewPaneProps {
@@ -18,6 +18,7 @@ interface WebviewPaneProps {
   analyzing: boolean;
   analyzeStatus?: string | null;
   isRetrying?: boolean;
+  existingConnector?: ExistingConnectorInfo | null;
   onAnalyze: (webContentsId: number) => void;
   onWebviewIdChange?: (webContentsId: number | null) => void;
 }
@@ -36,6 +37,7 @@ export const WebviewPane: React.FC<WebviewPaneProps> = ({
   analyzing,
   analyzeStatus,
   isRetrying,
+  existingConnector,
   onAnalyze,
   onWebviewIdChange,
 }) => {
@@ -175,11 +177,23 @@ export const WebviewPane: React.FC<WebviewPaneProps> = ({
           ) : (
             <>
               <Sparkles className="w-4 h-4" />
-              I&apos;m Playing Music — Analyze &amp; Generate
+              {existingConnector
+                ? "I'm Playing Music — Analyze & Update"
+                : "I'm Playing Music — Analyze & Generate"}
             </>
           )}
         </button>
       </div>
+
+      {existingConnector && (
+        <div className="px-3 py-1.5 border-b border-sky-800/80 bg-sky-950/60 text-[11px] text-sky-200 flex items-center justify-between gap-2">
+          <span className="truncate">
+            <strong className="text-sky-300">Update Mode:</strong> Existing connector{' '}
+            <code className="text-sky-100">{existingConnector.connectorRelPath}</code> detected —
+            existing players and guards will be preserved additively.
+          </span>
+        </div>
+      )}
 
       <form
         onSubmit={handleNavigateSubmit}

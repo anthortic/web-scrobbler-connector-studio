@@ -58,6 +58,7 @@ export interface ConnectorIssue {
   updatedAt: string;
   labels: string[];
   extractedUrl: string | null;
+  extractedUrls?: string[];
   userLogin: string;
 }
 
@@ -116,12 +117,31 @@ export interface GeneratedConnectorPayload {
   diagnosis?: string;
 }
 
+export interface ExistingConnectorInfo {
+  label: string;
+  id: string;
+  siteSlug: string;
+  connectorRelPath: string;
+  matches: string[];
+  urlAlreadyMatched: boolean;
+}
+
+export interface DestructiveDiffWarning {
+  isDestructive: boolean;
+  deletedLines: number;
+  removedSymbols: string[];
+  summary: string;
+}
+
 export interface AppliedConnectorResult {
+  mode?: 'new' | 'update';
   branchName: string;
   connectorRelPath: string;
   connectorAbsPath: string;
   connectorCode: string;
+  connectorDiff?: string;
   connectorsTsDiff: string;
+  destructiveWarning?: DestructiveDiffWarning | null;
   generated: GeneratedConnectorPayload;
 }
 
@@ -132,6 +152,7 @@ export interface IssueWorkState {
   label: string;
   branchName: string;
   connectorRelPath: string;
+  mode?: 'new' | 'update';
   status: 'drafted' | 'committed' | 'pr_opened';
   commitSha?: string;
   prUrl?: string;
@@ -157,6 +178,7 @@ export interface CreatePrInput {
   branchName: string;
   title: string;
   body: string;
+  mode?: 'new' | 'update';
 }
 
 export interface CreatePrResult {
@@ -176,6 +198,7 @@ export interface DiagnoseAndFixInput {
   userHint?: string;
   connectorRelPath: string;
   branchName: string;
+  mode?: 'new' | 'update';
 }
 
 export interface StudioApi {
@@ -202,11 +225,23 @@ export interface StudioApi {
     forceGemini?: boolean;
   }) => Promise<AppliedConnectorResult>;
   diagnoseAndFixConnector: (input: DiagnoseAndFixInput) => Promise<AppliedConnectorResult>;
+  detectExistingConnector: (url: string) => Promise<ExistingConnectorInfo | null>;
   loadExistingConnector: (issueNumber: number) => Promise<AppliedConnectorResult | null>;
+  revertConnectorFile: (connectorRelPath: string) => Promise<{
+    connectorCode: string;
+    connectorDiff: string;
+    connectorsTsDiff: string;
+    destructiveWarning: DestructiveDiffWarning | null;
+  }>;
   saveConnectorEdits: (params: {
     connectorRelPath: string;
     connectorCode: string;
-  }) => Promise<{ connectorsTsDiff: string; fullDiff: string }>;
+  }) => Promise<{
+    connectorsTsDiff: string;
+    connectorDiff: string;
+    fullDiff: string;
+    destructiveWarning: DestructiveDiffWarning | null;
+  }>;
   getCurrentDiff: () => Promise<string>;
 
   buildAndTestFirefox: (targetUrl: string) => Promise<BuildAndTestResult>;
@@ -219,6 +254,7 @@ export interface StudioApi {
     label: string;
     branchName: string;
     connectorRelPath: string;
+    mode?: 'new' | 'update';
   }) => Promise<IssueWorkState>;
   createPullRequest: (input: CreatePrInput) => Promise<CreatePrResult>;
 }

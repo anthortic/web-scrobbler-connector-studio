@@ -14,36 +14,91 @@ function sanitizeError(msg: string, secret?: string): string {
   return clean.split(secret).join('***REDACTED***');
 }
 
-export async function formatConnectorFiles(repoDir: string, files: string[]): Promise<void> {
-  const opts = {
-    cwd: repoDir,
-    shell: process.platform === 'win32',
-    maxBuffer: 10 * 1024 * 1024,
-  };
-  const localPrettierBin = path.join(
+async function ensureRepoNodeModules(repoDir: string): Promise<void> {
+  const prettierBin = path.join(
     repoDir,
     'node_modules',
     '.bin',
     process.platform === 'win32' ? 'prettier.cmd' : 'prettier'
   );
-  const hasLocalPrettier = await pathExists(localPrettierBin);
+  if (await pathExists(prettierBin)) return;
 
-  // Use local repo Prettier when installed, else fall back to npx --yes prettier (still reads repo .prettierrc)
+  const pm = (await pathExists(path.join(repoDir, 'pnpm-lock.yaml'))) ? 'pnpm' : 'npm';
+  await execFileAsync(pm, ['install'], {
+    cwd: repoDir,
+    shell: process.platform === 'win32',
+    maxBuffer: 20 * 1024 * 1024,
+  });
+}
+
+export async function formatConnectorFiles(repoDir: string, files: string[]): Promise<void> {
+  const uniqueFiles = Array.from(new Set(files.filter(Boolean)));
+  if (uniqueFiles.length === 0) return;
+
+  await ensureRepoNodeModules(repoDir);
+
+  const opts = {
+    cwd: repoDir,
+    shell: process.platform === 'win32',
+    maxBuffer: 10 * 1024 * 1024,
+  };
+
   try {
-    if (hasLocalPrettier) {
-      await execFileAsync('npx', ['--no-install', 'prettier', '--write', ...files], opts);
-    } else {
-      await execFileAsync('npx', ['--yes', 'prettier', '--write', ...files], opts);
-    }
+    await execFileAsync('npx', ['--no-install', 'prettier', '--write', ...uniqueFiles], opts);
   } catch (err: unknown) {
-    const e = err as { stderr?: string; message?: string };
-    throw new Error(`Prettier formatting failed: ${e.stderr || e.message || String(err)}`);
+    const e = err as { stderr?: string; stdout?: string; message?: string };
+    throw new Error(
+      sanitizeError(`Prettier formatting failed: ${e.stderr || e.stdout || e.message || String(err)}`)
+    );
   }
 
   try {
-    await execFileAsync('npx', ['--no-install', 'eslint', '--fix', ...files], opts);
+    await execFileAsync('npx', ['--no-install', 'eslint', '--fix', ...uniqueFiles], opts);
   } catch {
-    // Non-fatal if eslint isn't installed or reports remaining warnings
+    // Remaining ESLint issues will be caught explicitly by runLocalCiPreflight before commit
+  }
+}
+
+async function runLocalCiPreflight(repoDir: string, filesToCheck: string[]): Promise<void> {
+  await ensureRepoNodeModules(repoDir);
+  const opts = {
+    cwd: repoDir,
+    shell: process.platform === 'win32',
+    maxBuffer: 10 * 1024 * 1024,
+  };
+
+  try {
+    await execFileAsync('npx', ['--no-install', 'prettier', '--check', ...filesToCheck], opts);
+  } catch (err: unknown) {
+    const e = err as { stderr?: string; stdout?: string; message?: string };
+    throw new Error(
+      sanitizeError(`Pre-flight lint:prettier failed: ${e.stderr || e.stdout || e.message}`)
+    );
+  }
+
+  try {
+    await execFileAsync('npx', ['--no-install', 'eslint', ...filesToCheck], opts);
+  } catch (err: unknown) {
+    const e = err as { stderr?: string; stdout?: string; message?: string };
+    throw new Error(
+      sanitizeError(`Pre-flight ESLint failed: ${e.stdout || e.stderr || e.message}`)
+    );
+  }
+
+  const testFile = path.join(repoDir, 'tests/background/connectors.test.ts');
+  if (await pathExists(testFile)) {
+    try {
+      await execFileAsync(
+        'npx',
+        ['--no-install', 'vitest', 'run', 'tests/background/connectors.test.ts'],
+        opts
+      );
+    } catch (err: unknown) {
+      const e = err as { stderr?: string; stdout?: string; message?: string };
+      throw new Error(
+        sanitizeError(`Pre-flight connectors.test.ts failed: ${e.stdout || e.stderr || e.message}`)
+      );
+    }
   }
 }
 
@@ -314,15 +369,70 @@ export async function stageAndCommitConnector(params: {
   connectorRelPath: string;
   commitMessage: string;
 }): Promise<string> {
-  await verifyAddedConnectorsExist(params.repoDir);
-  await formatConnectorFiles(params.repoDir, [
-    params.connectorRelPath,
-    'src/core/connectors.ts',
-  ]);
-  await runGit(['add', params.connectorRelPath, 'src/core/connectors.ts'], params.repoDir);
-  await runGit(['commit', '-m', params.commitMessage], params.repoDir);
+  const registryDiff = await getGitDiff(params.repoDir, 'src/core/connectors.ts').catch(() => '');
+  const registryModified = Boolean(registryDiff.trim());
+
+  const filesToStage = registryModified
+    ? [params.connectorRelPath, 'src/core/connectors.ts']
+    : [params.connectorRelPath];
+
+  if (registryModified) {
+    await verifyAddedConnectorsExist(params.repoDir);
+  }
+
+  await formatConnectorFiles(params.repoDir, filesToStage);
+  await runLocalCiPreflight(params.repoDir, filesToStage);
+
+  await runGit(['add', ...filesToStage], params.repoDir);
+  try {
+    await runGit(['commit', '-m', params.commitMessage], params.repoDir);
+  } catch (err: unknown) {
+    const msg = (err as Error).message;
+    if (/Author identity unknown|Please tell me who you are/i.test(msg)) {
+      throw new Error(
+        'Git author identity is not configured on this machine. Run these two commands in your terminal, then click Stage & Commit again:\n' +
+          '  git config --global user.name "Your Name"\n' +
+          '  git config --global user.email "you@example.com"'
+      );
+    }
+    throw err;
+  }
   const { stdout: sha } = await runGit(['rev-parse', '--short', 'HEAD'], params.repoDir);
   return sha;
+}
+
+export async function getFileAtUpstream(repoDir: string, relPath: string): Promise<string | null> {
+  const defaultBranch = await detectDefaultBranch(repoDir);
+  try {
+    const { stdout } = await runGit(['show', `upstream/${defaultBranch}:${relPath}`], repoDir);
+    return stdout ? stdout + '\n' : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function getConnectorDiffAgainstUpstream(
+  repoDir: string,
+  relPath: string
+): Promise<string> {
+  const defaultBranch = await detectDefaultBranch(repoDir);
+  try {
+    const { stdout } = await runGit(['diff', `upstream/${defaultBranch}`, '--', relPath], repoDir);
+    return stdout;
+  } catch {
+    return getGitDiff(repoDir, relPath).catch(() => '');
+  }
+}
+
+export async function revertConnectorFilesToUpstream(
+  repoDir: string,
+  connectorRelPath: string
+): Promise<void> {
+  const defaultBranch = await detectDefaultBranch(repoDir);
+  await runGit(
+    ['checkout', `upstream/${defaultBranch}`, '--', connectorRelPath, 'src/core/connectors.ts'],
+    repoDir
+  );
 }
 
 export async function pushBranchToFork(params: {

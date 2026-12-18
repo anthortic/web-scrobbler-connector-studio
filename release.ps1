@@ -1,4 +1,4 @@
-﻿param(
+param(
   [ValidateSet('patch', 'minor', 'major')]
   [string]$Bump,
 
@@ -10,6 +10,7 @@
 )
 
 $ErrorActionPreference = 'Stop'
+$utf8NoBom = New-Object System.Text.UTF8Encoding $false
 
 function Invoke-Checked {
   param([string]$Label, [scriptblock]$Cmd)
@@ -23,7 +24,7 @@ function Invoke-Checked {
 # 1. Load queued notes from .release-notes.json (if present)
 $queued = $null
 if (Test-Path $NotesFile) {
-  $raw = (Get-Content $NotesFile -Raw).Trim()
+  $raw = (Get-Content $NotesFile -Raw).TrimStart([char]0xFEFF).Trim()
   if ($raw) {
     $queued = $raw | ConvertFrom-Json
   }
@@ -57,7 +58,7 @@ $resolvedTitle = if ($PSBoundParameters.ContainsKey('Title')) {
   'Update Web Scrobbler Connector Studio'
 }
 
-Write-Host "==> Release plan:" -ForegroundColor Green
+Write-Host '==> Release plan:' -ForegroundColor Green
 Write-Host "    Bump:  $resolvedBump"
 Write-Host "    Title: $resolvedTitle"
 if ($resolvedNotes.Count -gt 0) {
@@ -83,7 +84,7 @@ if ($pending) {
   }
 
   $tmpMsg = Join-Path $env:TEMP 'ws-studio-commit-msg.txt'
-  Set-Content -Path $tmpMsg -Value $fullMessage -Encoding UTF8 -NoNewline
+  [System.IO.File]::WriteAllText($tmpMsg, $fullMessage, $utf8NoBom)
 
   try {
     Invoke-Checked 'Committing changes' { git commit -F $tmpMsg }
@@ -91,7 +92,7 @@ if ($pending) {
     Remove-Item $tmpMsg -ErrorAction SilentlyContinue
   }
 } else {
-  Write-Host "`nWorking tree is already clean — skipping commit." -ForegroundColor Yellow
+  Write-Host "`nWorking tree is already clean - skipping commit." -ForegroundColor Yellow
 }
 
 # 4. Sync with remote main before bumping version
@@ -106,14 +107,14 @@ Write-Host "`nCreated release tag: v$newVersion" -ForegroundColor Green
 # 6. Push main + tags to trigger Windows & Linux GitHub Release build
 Invoke-Checked 'Pushing main and tags to GitHub' { git push origin main --tags }
 
-# 7. Wipe .release-notes.json ONLY after push succeeds
+# 7. Wipe .release-notes.json ONLY after push succeeds (UTF-8 without BOM)
 if (Test-Path $NotesFile) {
-  $emptyPayload = @{
+  $emptyPayload = (@{
     bump  = 'patch'
     title = ''
     notes = @()
-  } | ConvertTo-Json -Depth 3
-  Set-Content -Path $NotesFile -Value ($emptyPayload + "`n") -Encoding UTF8
+  } | ConvertTo-Json -Depth 3) + "`n"
+  [System.IO.File]::WriteAllText((Join-Path (Get-Location) $NotesFile), $emptyPayload, $utf8NoBom)
   Write-Host "`nCleared $NotesFile for the next release cycle." -ForegroundColor Green
 }
 

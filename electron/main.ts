@@ -15,7 +15,14 @@ import { captureWebviewDom, testConnectorSelectorsInWebview } from './services/d
 import {
   diagnoseAndFixConnectorWithGemini,
   generateConnectorWithGemini,
+  updateExistingConnectorWithGemini,
 } from './services/geminiService';
+import {
+  analyzeDestructiveDiff,
+  appendMatchesToExistingConnector,
+  findExistingConnectorForUrl,
+  findExistingConnectorForUrls,
+} from './services/existingConnectorService';
 import {
   LOCAL_CONFIDENCE_THRESHOLD,
   tryGenerateConnectorLocally,
@@ -28,10 +35,14 @@ import {
   cloneOrSyncRepo,
   createOrCheckoutFeatureBranch,
   detectDefaultBranch,
+  formatConnectorFiles,
+  getConnectorDiffAgainstUpstream,
+  getFileAtUpstream,
   getGitDiff,
   getRepoStatus,
   popDraftStashForBranch,
   pushBranchToFork,
+  revertConnectorFilesToUpstream,
   runGit,
   stageAndCommitConnector,
   stashDraftForBranch,
@@ -200,6 +211,42 @@ function registerIpcHandlers(): void {
     }
   );
 
+  ipcMain.handle('connector:detectExisting', async (_e, url: string) => {
+    const { repoDir } = getSettings();
+    const match = await findExistingConnectorForUrl(repoDir, url);
+    if (!match) return null;
+    return {
+      label: match.label,
+      id: match.id,
+      siteSlug: match.siteSlug,
+      connectorRelPath: match.connectorRelPath,
+      matches: match.matches,
+      urlAlreadyMatched: match.urlAlreadyMatched,
+    };
+  });
+
+  ipcMain.handle('connector:revertFile', async (_e, connectorRelPath: string) => {
+    const { repoDir } = getSettings();
+    await revertConnectorFilesToUpstream(repoDir, connectorRelPath);
+    const absPath = path.join(repoDir, connectorRelPath);
+    const connectorCode = await fs.readFile(absPath, 'utf8');
+    const [connectorDiff, connectorsTsDiff] = await Promise.all([
+      getConnectorDiffAgainstUpstream(repoDir, connectorRelPath),
+      getGitDiff(repoDir, 'src/core/connectors.ts'),
+    ]);
+    sendBuildLog({
+      stream: 'system',
+      text: `[OK] Reverted ${connectorRelPath} and src/core/connectors.ts to upstream/master\n`,
+      timestamp: new Date().toISOString(),
+    });
+    return {
+      connectorCode,
+      connectorDiff,
+      connectorsTsDiff,
+      destructiveWarning: null,
+    };
+  });
+
   ipcMain.handle(
     'connector:generateAndApply',
     async (
@@ -207,10 +254,131 @@ function registerIpcHandlers(): void {
       params: { issue: ConnectorIssue; capture: DomCaptureResult; forceGemini?: boolean }
     ) => {
       const settings = getSettings();
+      const allCandidateUrls = Array.from(
+        new Set([params.capture.url, ...(params.issue.extractedUrls || [])].filter(Boolean))
+      );
+      const existing = await findExistingConnectorForUrls(settings.repoDir, allCandidateUrls);
+
+      // UPDATE MODE: Existing connector found — preserve all existing players & guards additively
+      if (existing) {
+        sendBuildLog({
+          stream: 'system',
+          text: `[Update Mode] Existing connector detected: ${existing.connectorRelPath} (${existing.label}) — running additive update to preserve all existing players and guards...\n`,
+          timestamp: new Date().toISOString(),
+        });
+
+        const updated = await updateExistingConnectorWithGemini({
+          apiKey: settings.geminiApiKey,
+          model: settings.geminiModel,
+          repoDir: settings.repoDir,
+          issue: params.issue,
+          capture: params.capture,
+          existing,
+        });
+
+        const branchName = `fix/${existing.siteSlug}-${params.issue.number}`;
+        await createOrCheckoutFeatureBranch(settings.repoDir, branchName);
+
+        const connectorAbsPath = path.join(settings.repoDir, existing.connectorRelPath);
+        const normalized = updated.connectorCode.endsWith('\n')
+          ? updated.connectorCode
+          : updated.connectorCode + '\n';
+        await fs.writeFile(connectorAbsPath, normalized, 'utf8');
+
+        let registryModified = false;
+        if (!existing.urlAlreadyMatched && updated.additionalMatches?.length) {
+          registryModified = await appendMatchesToExistingConnector(
+            settings.repoDir,
+            existing.id,
+            updated.additionalMatches
+          );
+        }
+
+        await formatConnectorFiles(
+          settings.repoDir,
+          registryModified
+            ? [existing.connectorRelPath, 'src/core/connectors.ts']
+            : [existing.connectorRelPath]
+        );
+
+        const [connectorCode, connectorDiff, connectorsTsDiff] = await Promise.all([
+          fs.readFile(connectorAbsPath, 'utf8'),
+          getConnectorDiffAgainstUpstream(settings.repoDir, existing.connectorRelPath),
+          getGitDiff(settings.repoDir, 'src/core/connectors.ts'),
+        ]);
+
+        const destructiveWarning = analyzeDestructiveDiff(existing.existingCode, connectorCode);
+        if (destructiveWarning.isDestructive) {
+          sendBuildLog({
+            stream: 'stderr',
+            text: `[WARNING] ${destructiveWarning.summary}\n`,
+            timestamp: new Date().toISOString(),
+          });
+        } else {
+          sendBuildLog({
+            stream: 'system',
+            text: `[OK] Additive update applied cleanly to ${existing.connectorRelPath}\n`,
+            timestamp: new Date().toISOString(),
+          });
+        }
+
+        upsertWorkState({
+          issueNumber: params.issue.number,
+          issueTitle: params.issue.title,
+          siteSlug: existing.siteSlug,
+          label: existing.label,
+          branchName,
+          connectorRelPath: existing.connectorRelPath,
+          mode: 'update',
+          status: 'drafted',
+        });
+
+        return {
+          mode: 'update' as const,
+          branchName,
+          connectorRelPath: existing.connectorRelPath,
+          connectorAbsPath,
+          connectorCode,
+          connectorDiff,
+          connectorsTsDiff,
+          destructiveWarning,
+          generated: updated,
+        };
+      }
+
+      // NEW CONNECTOR MODE — always escalate to Gemini if multiple URLs exist or host differs
       const mode = settings.analysisMode || 'local-first';
+      const issueUrls = params.issue.extractedUrls || [];
+      const hasMultipleUrls = issueUrls.length > 1;
+      let urlDiffersFromIssue = false;
+      if (params.issue.extractedUrl) {
+        try {
+          const liveHost = new URL(params.capture.url).hostname.replace(/^www\./, '').toLowerCase();
+          const issueHost = new URL(params.issue.extractedUrl).hostname
+            .replace(/^www\./, '')
+            .toLowerCase();
+          urlDiffersFromIssue = liveHost !== issueHost;
+        } catch {
+          // ignore
+        }
+      }
+
+      const mustConsultAi = hasMultipleUrls || urlDiffersFromIssue;
+      if (mustConsultAi && !params.forceGemini && mode !== 'local-only') {
+        sendBuildLog({
+          stream: 'system',
+          text: `[AI Escalation] ${
+            hasMultipleUrls
+              ? `Issue references ${issueUrls.length} URLs`
+              : 'Live player URL host differs from issue URL'
+          } — consulting Gemini directly instead of local-only generation...\n`,
+          timestamp: new Date().toISOString(),
+        });
+      }
+
       let generated;
 
-      if (!params.forceGemini && mode !== 'gemini-only') {
+      if (!params.forceGemini && !mustConsultAi && mode !== 'gemini-only') {
         const local = tryGenerateConnectorLocally({
           issue: params.issue,
           capture: params.capture,
@@ -261,8 +429,11 @@ function registerIpcHandlers(): void {
         payload: generated,
       });
 
-      const connectorsTsDiff = await getGitDiff(settings.repoDir, 'src/core/connectors.ts');
-      const connectorCode = await fs.readFile(connectorAbsPath, 'utf8');
+      const [connectorCode, connectorDiff, connectorsTsDiff] = await Promise.all([
+        fs.readFile(connectorAbsPath, 'utf8'),
+        getConnectorDiffAgainstUpstream(settings.repoDir, connectorRelPath),
+        getGitDiff(settings.repoDir, 'src/core/connectors.ts'),
+      ]);
 
       upsertWorkState({
         issueNumber: params.issue.number,
@@ -271,21 +442,25 @@ function registerIpcHandlers(): void {
         label: generated.label,
         branchName,
         connectorRelPath,
+        mode: 'new',
         status: 'drafted',
       });
 
       return {
+        mode: 'new' as const,
         branchName,
         connectorRelPath,
         connectorAbsPath,
         connectorCode,
+        connectorDiff,
         connectorsTsDiff,
+        destructiveWarning: null,
         generated,
       };
     }
   );
 
-  ipcMain.handle('connector:diagnoseAndFix', async (_e, input: DiagnoseAndFixInput) => {
+    ipcMain.handle('connector:diagnoseAndFix', async (_e, input: DiagnoseAndFixInput) => {
     const settings = getSettings();
     const modelName = settings.geminiModel?.trim() || 'gemini-3.8-flash';
     const startedAt = Date.now();
@@ -324,8 +499,16 @@ function registerIpcHandlers(): void {
       payload: fixed,
     });
 
-    const connectorsTsDiff = await getGitDiff(settings.repoDir, 'src/core/connectors.ts');
-    const connectorCode = await fs.readFile(connectorAbsPath, 'utf8');
+    const [connectorCode, connectorDiff, connectorsTsDiff, upstreamCode] = await Promise.all([
+      fs.readFile(connectorAbsPath, 'utf8'),
+      getConnectorDiffAgainstUpstream(settings.repoDir, connectorRelPath),
+      getGitDiff(settings.repoDir, 'src/core/connectors.ts'),
+      getFileAtUpstream(settings.repoDir, connectorRelPath),
+    ]);
+
+    const destructiveWarning = upstreamCode
+      ? analyzeDestructiveDiff(upstreamCode, connectorCode)
+      : null;
 
     sendBuildLog({
       stream: 'system',
@@ -334,11 +517,14 @@ function registerIpcHandlers(): void {
     });
 
     return {
+      mode: upstreamCode ? ('update' as const) : (input.mode || ('new' as const)),
       branchName: input.branchName,
       connectorRelPath,
       connectorAbsPath,
       connectorCode,
+      connectorDiff,
       connectorsTsDiff,
+      destructiveWarning,
       generated: fixed,
     };
   });
@@ -427,12 +613,23 @@ function registerIpcHandlers(): void {
       });
     }
 
+    const [connectorDiff, upstreamCode] = await Promise.all([
+      getConnectorDiffAgainstUpstream(repoDir, work.connectorRelPath),
+      getFileAtUpstream(repoDir, work.connectorRelPath),
+    ]);
+    const destructiveWarning = upstreamCode
+      ? analyzeDestructiveDiff(upstreamCode, connectorCode)
+      : null;
+
     return {
+      mode: upstreamCode ? ('update' as const) : (work.mode || ('new' as const)),
       branchName: work.branchName,
       connectorRelPath: work.connectorRelPath,
       connectorAbsPath,
       connectorCode,
+      connectorDiff,
       connectorsTsDiff,
+      destructiveWarning,
       generated: {
         siteSlug: work.siteSlug,
         label: work.label,
@@ -452,11 +649,16 @@ function registerIpcHandlers(): void {
       const { repoDir } = getSettings();
       const absPath = path.join(repoDir, params.connectorRelPath);
       await fs.writeFile(absPath, params.connectorCode, 'utf8');
-      const [connectorsTsDiff, fullDiff] = await Promise.all([
+      const [connectorsTsDiff, connectorDiff, fullDiff, upstreamCode] = await Promise.all([
         getGitDiff(repoDir, 'src/core/connectors.ts'),
+        getConnectorDiffAgainstUpstream(repoDir, params.connectorRelPath),
         getGitDiff(repoDir),
+        getFileAtUpstream(repoDir, params.connectorRelPath),
       ]);
-      return { connectorsTsDiff, fullDiff };
+      const destructiveWarning = upstreamCode
+        ? analyzeDestructiveDiff(upstreamCode, params.connectorCode)
+        : null;
+      return { connectorsTsDiff, connectorDiff, fullDiff, destructiveWarning };
     }
   );
 
@@ -491,10 +693,12 @@ function registerIpcHandlers(): void {
         label: string;
         branchName: string;
         connectorRelPath: string;
+        mode?: 'new' | 'update';
       }
     ) => {
       const { repoDir } = getSettings();
-      const commitMessage = `Add ${params.label} connector (closes #${params.issue.number})`;
+      const verb = params.mode === 'update' ? 'Update' : 'Add';
+      const commitMessage = `${verb} ${params.label} connector (closes #${params.issue.number})`;
       const commitSha = await stageAndCommitConnector({
         repoDir,
         connectorRelPath: params.connectorRelPath,
@@ -508,6 +712,7 @@ function registerIpcHandlers(): void {
         label: params.label,
         branchName: params.branchName,
         connectorRelPath: params.connectorRelPath,
+        mode: params.mode,
         status: 'committed',
         commitSha,
       });
@@ -539,6 +744,7 @@ function registerIpcHandlers(): void {
       baseBranch,
       title: input.title,
       body: input.body,
+      mode: input.mode,
     });
 
     const existing = getWorkStates()[input.issueNumber];
