@@ -49,6 +49,20 @@ export const WebviewPane: React.FC<WebviewPaneProps> = ({
   const [isReady, setIsReady] = useState(false);
   const [canGoBack, setCanGoBack] = useState(false);
   const [canGoForward, setCanGoForward] = useState(false);
+  const [elapsedSec, setElapsedSec] = useState(0);
+
+  useEffect(() => {
+    if (!analyzing && !isRetrying) {
+      setElapsedSec(0);
+      return;
+    }
+    const started = Date.now();
+    setElapsedSec(0);
+    const timer = setInterval(() => {
+      setElapsedSec(Math.floor((Date.now() - started) / 1000));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [analyzing, isRetrying]);
 
   // Remount a fresh <webview> whenever the user selects a different connector request
   useEffect(() => {
@@ -158,31 +172,44 @@ export const WebviewPane: React.FC<WebviewPaneProps> = ({
           </p>
         </div>
 
-        <button
-          onClick={handleAnalyzeClick}
-          disabled={!selectedIssue || !isReady || analyzing || Boolean(isRetrying)}
-          className={`shrink-0 inline-flex items-center gap-2 px-3.5 py-2 rounded-md text-xs font-semibold bg-gradient-to-r text-white shadow-sm transition ${
-            isRetrying
-              ? 'from-amber-600 to-violet-600 opacity-95 cursor-wait'
-              : analyzing
-                ? 'from-indigo-600 to-violet-600 opacity-90 cursor-wait'
-                : 'from-indigo-600 to-violet-600 hover:from-indigo-500 hover:to-violet-500 disabled:opacity-40 disabled:cursor-not-allowed'
-          }`}
-        >
-          {analyzing || isRetrying ? (
-            <>
-              <Loader2 className="w-4 h-4 animate-spin" />
-              {analyzeStatus || (isRetrying ? 'AI retry...' : 'Generating...')}
-            </>
-          ) : (
-            <>
-              <Sparkles className="w-4 h-4" />
-              {existingConnector
-                ? "I'm Playing Music — Analyze & Update"
-                : "I'm Playing Music — Analyze & Generate"}
-            </>
+        <div className="shrink-0 flex items-center gap-1.5">
+          <button
+            onClick={handleAnalyzeClick}
+            disabled={!selectedIssue || !isReady || analyzing || Boolean(isRetrying)}
+            className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-md text-xs font-semibold bg-gradient-to-r text-white shadow-sm transition ${
+              isRetrying
+                ? 'from-amber-600 to-violet-600 opacity-95 cursor-wait'
+                : analyzing
+                  ? 'from-indigo-600 to-violet-600 opacity-90 cursor-wait'
+                  : 'from-indigo-600 to-violet-600 hover:from-indigo-500 hover:to-violet-500 disabled:opacity-40 disabled:cursor-not-allowed'
+            }`}
+          >
+            {analyzing || isRetrying ? (
+              <>
+                <Loader2 className="w-4 h-4 animate-spin" />
+                {analyzeStatus || (isRetrying ? 'AI retry...' : 'Generating...')}
+                {elapsedSec > 0 && (
+                  <span className="font-mono text-[11px] opacity-90">{elapsedSec}s</span>
+                )}
+              </>
+            ) : (
+              <>
+                <Sparkles className="w-4 h-4" />
+                I&apos;m Playing Music — Analyze &amp; Generate
+              </>
+            )}
+          </button>
+          {(analyzing || isRetrying) && (
+            <button
+              type="button"
+              onClick={() => void window.studioApi.cancelAiRequest()}
+              title="Cancel in-flight AI request"
+              className="px-2.5 py-2 rounded-md text-xs font-medium bg-rose-900/80 hover:bg-rose-800 border border-rose-700 text-rose-100 transition"
+            >
+              Cancel
+            </button>
           )}
-        </button>
+        </div>
       </div>
 
       {existingConnector && (

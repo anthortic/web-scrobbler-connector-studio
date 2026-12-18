@@ -19,7 +19,9 @@ import type {
   DomCaptureResult,
   IssueWorkState,
   LiveSelectorTestResult,
+  PrFeedbackSummary,
 } from '../../shared/types';
+import { PrFeedbackCard } from './PrFeedbackCard';
 
 interface TrackChangeEntry {
   artist: string | null;
@@ -36,6 +38,11 @@ interface CodeDiffPanelProps {
   committing: boolean;
   retryingGemini: boolean;
   diagnosing: boolean;
+  prFeedback?: PrFeedbackSummary | null;
+  loadingPrFeedback?: boolean;
+  includePrFeedbackInAi?: boolean;
+  onToggleIncludePrFeedback?: (next: boolean) => void;
+  onRefreshPrFeedback?: () => void;
   onSaveEdits: (code: string) => Promise<void>;
   onRetryWithGemini: () => void;
   onDiagnoseAndFix: (params: {
@@ -57,6 +64,11 @@ export const CodeDiffPanel: React.FC<CodeDiffPanelProps> = ({
   committing,
   retryingGemini,
   diagnosing,
+  prFeedback,
+  loadingPrFeedback,
+  includePrFeedbackInAi,
+  onToggleIncludePrFeedback,
+  onRefreshPrFeedback,
   onSaveEdits,
   onRetryWithGemini,
   onDiagnoseAndFix,
@@ -396,6 +408,24 @@ export const CodeDiffPanel: React.FC<CodeDiffPanelProps> = ({
     <aside className="w-[480px] shrink-0 border-l border-slate-800 bg-slate-900/70 flex flex-col min-h-0">
       {/* Always-visible Live In-Pane Selector Check */}
       {renderLiveCheckCard()}
+
+      <PrFeedbackCard
+        feedback={prFeedback ?? null}
+        loading={Boolean(loadingPrFeedback)}
+        diagnosing={diagnosing}
+        includeInAi={includePrFeedbackInAi ?? true}
+        onToggleIncludeInAi={(v) => onToggleIncludePrFeedback?.(v)}
+        onRefresh={() => onRefreshPrFeedback?.()}
+        onFixWithAi={() =>
+          void onDiagnoseAndFix({
+            code: draftCode,
+            liveTest,
+            userHint:
+              diagnoseHint.trim() ||
+              'Address all GitHub Pull Request maintainer review comments and failing CI checks.',
+          })
+        }
+      />
 
       {/* Header & Branch */}
       <div className="px-3 py-2.5 border-b border-slate-800 space-y-2 shrink-0">

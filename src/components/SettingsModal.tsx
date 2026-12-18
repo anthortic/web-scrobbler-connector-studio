@@ -139,6 +139,27 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </select>
           </div>
 
+          <div>
+            <label className="block font-medium text-slate-300 mb-1">
+              Gemini Thinking Depth
+            </label>
+            <select
+              value={form.geminiThinkingLevel || 'auto'}
+              onChange={(e) =>
+                setForm({
+                  ...form,
+                  geminiThinkingLevel: e.target.value as AppSettings['geminiThinkingLevel'],
+                })
+              }
+              className="w-full px-3 py-2 rounded-md bg-slate-950 border border-slate-800 text-slate-200 focus:outline-none focus:border-indigo-500"
+            >
+              <option value="auto">Auto (Model Default)</option>
+              <option value="low">Low (Fastest responses)</option>
+              <option value="medium">Medium (Balanced speed &amp; accuracy)</option>
+              <option value="high">High (Deepest analysis, slower)</option>
+            </select>
+          </div>
+
           <div className="pt-2 flex justify-end gap-2">
             <button
               type="button"

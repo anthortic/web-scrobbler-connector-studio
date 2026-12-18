@@ -5,6 +5,7 @@ import type {
   LocalDomAnalysis,
 } from '../../shared/types';
 import type { RepoPatternIndex } from './repoPatternMinerService';
+import { runLiveConnectorEvaluation } from './liveRuntimeEval';
 
 function capturePageInWebview(repoIndex: RepoPatternIndex | null): DomCaptureResult {
   const MAX_HTML_CHARS = 95000;
@@ -999,11 +1000,5 @@ export async function testConnectorSelectorsInWebview(
   webContentsId: number,
   connectorCode: string
 ): Promise<LiveSelectorTestResult> {
-  const wc = webContents.fromId(webContentsId);
-  if (!wc || wc.isDestroyed()) {
-    throw new Error('Target webview is not ready.');
-  }
-  const parsed = parseSelectorsFromCode(connectorCode);
-  const script = `(${evaluateSelectorsInPage.toString()})(${JSON.stringify(parsed)})`;
-  return (await wc.executeJavaScript(script, true)) as LiveSelectorTestResult;
+  return runLiveConnectorEvaluation(webContentsId, connectorCode);
 }

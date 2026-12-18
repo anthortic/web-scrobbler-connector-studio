@@ -20,6 +20,7 @@ const store = new Store<StoreSchema>({
       geminiModel: 'gemini-3.8-flash',
       firefoxBinaryPath: '',
       analysisMode: 'local-first',
+      geminiThinkingLevel: 'auto',
     },
     workStates: {},
   },

@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   GitBranch,
   GitPullRequest,
@@ -7,6 +7,9 @@ import {
   DownloadCloud,
   CheckCircle2,
   AlertTriangle,
+  Copy,
+  Check,
+  X,
 } from 'lucide-react';
 import type { RepoStatus } from '../../shared/types';
 
@@ -20,6 +23,8 @@ interface TopBarProps {
   onFetchIssues: () => void;
   onOpenSettings: () => void;
   onOpenPrModal: () => void;
+  toast?: { kind: 'info' | 'error'; text: string } | null;
+  onDismissToast?: () => void;
 }
 
 export const TopBar: React.FC<TopBarProps> = ({
@@ -32,7 +37,14 @@ export const TopBar: React.FC<TopBarProps> = ({
   onFetchIssues,
   onOpenSettings,
   onOpenPrModal,
+  toast,
+  onDismissToast,
 }) => {
+  const [copiedToast, setCopiedToast] = useState(false);
+
+  useEffect(() => {
+    setCopiedToast(false);
+  }, [toast?.text]);
   return (
     <header className="h-14 shrink-0 border-b border-slate-800 bg-slate-900/95 px-4 flex items-center justify-between gap-4">
       <div className="flex items-center gap-3 min-w-0">
@@ -67,6 +79,50 @@ export const TopBar: React.FC<TopBarProps> = ({
             )}
           </div>
         </div>
+      </div>
+
+      {/* Inline Error / Status Bar between Title and Sync Repo */}
+      <div className="flex-1 min-w-0 flex justify-center px-2" data-slot="topbar-inline-toast">
+        {toast && (
+          <div
+            title={toast.text}
+            className={`w-full max-w-xl px-2.5 py-1 rounded-md text-xs flex items-center justify-between gap-2 border ${
+              toast.kind === 'error'
+                ? 'bg-rose-950/90 border-rose-800 text-rose-200'
+                : 'bg-indigo-950/90 border-indigo-800 text-indigo-200'
+            }`}
+          >
+            <span className="truncate select-text">{toast.text}</span>
+            <div className="flex items-center gap-1 shrink-0">
+              {toast.kind === 'error' && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await navigator.clipboard.writeText(toast.text);
+                    setCopiedToast(true);
+                    setTimeout(() => setCopiedToast(false), 2000);
+                  }}
+                  title="Copy error message"
+                  className="p-1 rounded hover:bg-rose-900 text-rose-200"
+                >
+                  {copiedToast ? (
+                    <Check className="w-3 h-3 text-emerald-400" />
+                  ) : (
+                    <Copy className="w-3 h-3" />
+                  )}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={onDismissToast}
+                title="Dismiss"
+                className="p-1 rounded hover:bg-black/25 opacity-75 hover:opacity-100"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            </div>
+          </div>
+        )}
       </div>
 
       <div className="flex items-center gap-2">

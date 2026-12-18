@@ -7,6 +7,7 @@ export interface AppSettings {
   geminiModel: string;
   firefoxBinaryPath: string;
   analysisMode?: AnalysisMode;
+  geminiThinkingLevel?: 'auto' | 'low' | 'medium' | 'high';
 }
 
 export interface LocalDomAnalysis {
@@ -196,9 +197,58 @@ export interface DiagnoseAndFixInput {
   capture: DomCaptureResult;
   liveTest: LiveSelectorTestResult | null;
   userHint?: string;
+  prFeedback?: PrFeedbackSummary | null;
   connectorRelPath: string;
   branchName: string;
   mode?: 'new' | 'update';
+}
+
+export interface PrCheckRun {
+  name: string;
+  status: string;
+  conclusion: string | null;
+  title: string | null;
+  summary: string | null;
+  htmlUrl: string | null;
+}
+
+export interface PrReviewSummary {
+  author: string;
+  state: string;
+  body: string;
+  submittedAt: string;
+}
+
+export interface PrInlineComment {
+  author: string;
+  path: string;
+  line: number | null;
+  body: string;
+  diffHunk: string;
+  createdAt: string;
+}
+
+export interface PrIssueComment {
+  author: string;
+  body: string;
+  createdAt: string;
+}
+
+export interface PrFeedbackSummary {
+  prNumber: number;
+  title: string;
+  state: string;
+  merged: boolean;
+  draft: boolean;
+  mergeableState: string | null;
+  htmlUrl: string;
+  headSha: string;
+  updatedAt: string;
+  fetchedAt: string;
+  checks: PrCheckRun[];
+  reviews: PrReviewSummary[];
+  inlineComments: PrInlineComment[];
+  issueComments: PrIssueComment[];
 }
 
 export interface StudioApi {
@@ -225,6 +275,8 @@ export interface StudioApi {
     forceGemini?: boolean;
   }) => Promise<AppliedConnectorResult>;
   diagnoseAndFixConnector: (input: DiagnoseAndFixInput) => Promise<AppliedConnectorResult>;
+  cancelAiRequest: () => Promise<boolean>;
+  fetchPrFeedback: (prNumber: number) => Promise<PrFeedbackSummary>;
   detectExistingConnector: (url: string) => Promise<ExistingConnectorInfo | null>;
   loadExistingConnector: (issueNumber: number) => Promise<AppliedConnectorResult | null>;
   revertConnectorFile: (connectorRelPath: string) => Promise<{

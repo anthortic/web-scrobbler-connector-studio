@@ -1,4 +1,5 @@
 import { GoogleGenAI, Type } from '@google/genai';
+import { generateContentMonitored } from './geminiStreamHelper';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type {
@@ -113,7 +114,7 @@ export async function generateConnectorWithGemini(params: {
   ].join('\n');
 
   const ai = new GoogleGenAI({ apiKey: params.apiKey.trim() });
-  const response = await ai.models.generateContent({
+  const response = await generateContentMonitored(ai, {
     model: params.model.trim() || 'gemini-3.8-flash',
     contents: userPrompt,
     config: {
@@ -204,6 +205,74 @@ export async function diagnoseAndFixConnectorWithGemini(params: {
     input.userHint?.trim()
       ? '## User Hint (HIGH PRIORITY)\n' + input.userHint.trim() + '\n'
       : '',
+    ...(input.prFeedback
+      ? [
+          '## GitHub Pull Request #' +
+            input.prFeedback.prNumber +
+            ' Feedback & CI Checks (MUST ADDRESS ALL ITEMS)',
+          '- PR State: ' +
+            input.prFeedback.state +
+            (input.prFeedback.merged ? ' (merged)' : '') +
+            (input.prFeedback.mergeableState ? ' | mergeable: ' + input.prFeedback.mergeableState : ''),
+          ...(input.prFeedback.checks.filter(
+            (c) => c.conclusion && c.conclusion !== 'success' && c.conclusion !== 'neutral' && c.conclusion !== 'skipped'
+          ).length > 0
+            ? [
+                '### Failing CI Checks:',
+                ...input.prFeedback.checks
+                  .filter(
+                    (c) =>
+                      c.conclusion &&
+                      c.conclusion !== 'success' &&
+                      c.conclusion !== 'neutral' &&
+                      c.conclusion !== 'skipped'
+                  )
+                  .map(
+                    (c) =>
+                      '- [' +
+                      c.conclusion +
+                      '] ' +
+                      c.name +
+                      (c.title ? ': ' + c.title : '') +
+                      (c.summary ? '\n  ' + c.summary.slice(0, 500) : '')
+                  ),
+              ]
+            : []),
+          ...(input.prFeedback.reviews.length > 0
+            ? [
+                '### Maintainer Reviews:',
+                ...input.prFeedback.reviews.map(
+                  (r) => '- @' + r.author + ' [' + r.state + ']: ' + (r.body || '(no comment body)')
+                ),
+              ]
+            : []),
+          ...(input.prFeedback.inlineComments.length > 0
+            ? [
+                '### Inline Code Review Comments:',
+                ...input.prFeedback.inlineComments.map(
+                  (c) =>
+                    '- ' +
+                    c.path +
+                    (c.line ? ':' + c.line : '') +
+                    ' (@' +
+                    c.author +
+                    '): ' +
+                    c.body +
+                    (c.diffHunk ? '\n  Diff context:\n  ' + c.diffHunk.replace(/\n/g, '\n  ') : '')
+                ),
+              ]
+            : []),
+          ...(input.prFeedback.issueComments.length > 0
+            ? [
+                '### PR Conversation Comments:',
+                ...input.prFeedback.issueComments.map(
+                  (c) => '- @' + c.author + ': ' + c.body.slice(0, 800)
+                ),
+              ]
+            : []),
+          '',
+        ]
+      : []),
     '## Fresh Live Playback Capture',
     '- URL: ' + input.capture.url,
     '- Document Title: ' + input.capture.title,
@@ -230,7 +299,7 @@ export async function diagnoseAndFixConnectorWithGemini(params: {
   ].join('\n');
 
   const ai = new GoogleGenAI({ apiKey: params.apiKey.trim() });
-  const response = await ai.models.generateContent({
+  const response = await generateContentMonitored(ai, {
     model: params.model.trim() || 'gemini-3.8-flash',
     contents: diagnosisPrompt,
     config: {
@@ -343,7 +412,7 @@ export async function updateExistingConnectorWithGemini(params: {
   ].join('\n');
 
   const ai = new GoogleGenAI({ apiKey: params.apiKey.trim() });
-  const response = await ai.models.generateContent({
+  const response = await generateContentMonitored(ai, {
     model: params.model.trim() || 'gemini-3.8-flash',
     contents: userPrompt,
     config: {

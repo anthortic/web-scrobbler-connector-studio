@@ -1,4 +1,4 @@
-import type { ConnectorIssue, CreatePrResult } from '../../shared/types';
+import type { ConnectorIssue, CreatePrResult , PrFeedbackSummary } from '../../shared/types';
 
 const UPSTREAM_OWNER = 'web-scrobbler';
 const UPSTREAM_REPO = 'web-scrobbler';
@@ -260,5 +260,143 @@ export async function openPullRequest(params: {
     prNumber: pr.number,
     headRef,
     baseRef: params.baseBranch,
+  };
+}
+
+export async function fetchPullRequestFeedback(
+  token: string,
+  prNumber: number
+): Promise<PrFeedbackSummary> {
+  const headers = buildHeaders(token);
+  const base = `${API_BASE}/repos/${UPSTREAM_OWNER}/${UPSTREAM_REPO}`;
+
+  const prRes = await fetch(`${base}/pulls/${prNumber}`, { headers });
+  if (!prRes.ok) {
+    throw new Error(`Failed to fetch PR #${prNumber} (${prRes.status}): ${await prRes.text()}`);
+  }
+  const pr = (await prRes.json()) as {
+    number: number;
+    title: string;
+    state: string;
+    merged?: boolean;
+    draft?: boolean;
+    mergeable_state?: string | null;
+    html_url: string;
+    updated_at: string;
+    head?: { sha?: string };
+  };
+
+  const headSha = pr.head?.sha || '';
+
+  const [reviewsRes, inlineRes, commentsRes, checksRes] = await Promise.allSettled([
+    fetch(`${base}/pulls/${prNumber}/reviews?per_page=100`, { headers }),
+    fetch(`${base}/pulls/${prNumber}/comments?per_page=100`, { headers }),
+    fetch(`${base}/issues/${prNumber}/comments?per_page=100`, { headers }),
+    headSha
+      ? fetch(`${base}/commits/${headSha}/check-runs?per_page=100`, { headers })
+      : Promise.resolve(null),
+  ]);
+
+  const reviews: PrFeedbackSummary['reviews'] = [];
+  if (reviewsRes.status === 'fulfilled' && reviewsRes.value.ok) {
+    const rawReviews = (await reviewsRes.value.json()) as Array<{
+      user?: { login?: string } | null;
+      state?: string;
+      body?: string | null;
+      submitted_at?: string;
+    }>;
+    for (const r of rawReviews) {
+      const body = (r.body || '').trim();
+      const state = r.state || 'COMMENTED';
+      if (!body && state !== 'CHANGES_REQUESTED' && state !== 'APPROVED') continue;
+      reviews.push({
+        author: r.user?.login || 'unknown',
+        state,
+        body,
+        submittedAt: r.submitted_at || '',
+      });
+    }
+  }
+
+  const inlineComments: PrFeedbackSummary['inlineComments'] = [];
+  if (inlineRes.status === 'fulfilled' && inlineRes.value.ok) {
+    const rawInline = (await inlineRes.value.json()) as Array<{
+      user?: { login?: string } | null;
+      path?: string;
+      line?: number | null;
+      original_line?: number | null;
+      body?: string | null;
+      diff_hunk?: string | null;
+      created_at?: string;
+    }>;
+    for (const c of rawInline) {
+      const hunkLines = (c.diff_hunk || '').split('\n');
+      inlineComments.push({
+        author: c.user?.login || 'unknown',
+        path: c.path || '',
+        line: c.line ?? c.original_line ?? null,
+        body: (c.body || '').trim(),
+        diffHunk: hunkLines.slice(-8).join('\n'),
+        createdAt: c.created_at || '',
+      });
+    }
+  }
+
+  const issueComments: PrFeedbackSummary['issueComments'] = [];
+  if (commentsRes.status === 'fulfilled' && commentsRes.value.ok) {
+    const rawComments = (await commentsRes.value.json()) as Array<{
+      user?: { login?: string } | null;
+      body?: string | null;
+      created_at?: string;
+    }>;
+    for (const c of rawComments) {
+      const body = (c.body || '').trim();
+      if (!body) continue;
+      issueComments.push({
+        author: c.user?.login || 'unknown',
+        body,
+        createdAt: c.created_at || '',
+      });
+    }
+  }
+
+  const checks: PrFeedbackSummary['checks'] = [];
+  if (checksRes.status === 'fulfilled' && checksRes.value && checksRes.value.ok) {
+    const rawChecks = (await checksRes.value.json()) as {
+      check_runs?: Array<{
+        name?: string;
+        status?: string;
+        conclusion?: string | null;
+        html_url?: string | null;
+        output?: { title?: string | null; summary?: string | null };
+      }>;
+    };
+    for (const cr of rawChecks.check_runs || []) {
+      checks.push({
+        name: cr.name || 'check',
+        status: cr.status || 'unknown',
+        conclusion: cr.conclusion ?? null,
+        title: cr.output?.title ?? null,
+        summary: cr.output?.summary ? cr.output.summary.slice(0, 800) : null,
+        htmlUrl: cr.html_url ?? null,
+      });
+    }
+  }
+
+  return {
+    prNumber: pr.number,
+    title: pr.title,
+    state: pr.state,
+    merged: Boolean(pr.merged),
+    draft: Boolean(pr.draft),
+    mergeableState: pr.mergeable_state ?? null,
+    htmlUrl: pr.html_url,
+    headSha,
+    updatedAt: pr.updated_at,
+    fetchedAt: new Date().toISOString(),
+    checks,
+    reviews,
+    inlineComments,
+    issueComments,
   };
 }

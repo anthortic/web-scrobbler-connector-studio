@@ -8,6 +8,7 @@ import type {
   ExistingConnectorInfo,
   IssueWorkState,
   LiveSelectorTestResult,
+  PrFeedbackSummary,
   RepoStatus,
 } from '../shared/types';
 import { TopBar } from './components/TopBar';
@@ -41,6 +42,8 @@ export default function App() {
   const [targetUrl, setTargetUrl] = useState('');
   const [activeWebviewId, setActiveWebviewId] = useState<number | null>(null);
   const selectedIssueNumRef = useRef<number | null>(null);
+  const startupSyncRanRef = useRef(false);
+  const startupFetchRanRef = useRef(false);
 
   const [workStates, setWorkStates] = useState<Record<number, IssueWorkState>>({});
   const [analyzing, setAnalyzing] = useState(false);
@@ -49,16 +52,17 @@ export default function App() {
   const [applied, setApplied] = useState<AppliedConnectorResult | null>(null);
   const [committing, setCommitting] = useState(false);
   const [diagnosing, setDiagnosing] = useState(false);
+  const [prFeedback, setPrFeedback] = useState<PrFeedbackSummary | null>(null);
+  const [loadingPrFeedback, setLoadingPrFeedback] = useState(false);
+  const [includePrFeedbackInAi, setIncludePrFeedbackInAi] = useState(true);
   const [analyzeStatus, setAnalyzeStatus] = useState<string | null>(null);
 
-  const [terminalOpen, setTerminalOpen] = useState(false);
+  const [terminalOpen, setTerminalOpen] = useState(true);
   const [logs, setLogs] = useState<BuildLogEvent[]>([]);
   const [toast, setToast] = useState<{ kind: 'info' | 'error'; text: string } | null>(null);
-  const [copiedToast, setCopiedToast] = useState(false);
 
   const showToast = useCallback((kind: 'info' | 'error', text: string) => {
     setToast({ kind, text });
-    setCopiedToast(false);
     if (kind === 'error') {
       setLogs((prev) => [
         ...prev.slice(-800),
@@ -73,8 +77,9 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (!toast || toast.kind === 'error') return;
-    const t = setTimeout(() => setToast(null), 6500);
+    if (!toast) return;
+    const ms = toast.kind === 'error' ? 10000 : 6500;
+    const t = setTimeout(() => setToast(null), ms);
     return () => clearTimeout(t);
   }, [toast]);
 
@@ -89,6 +94,71 @@ export default function App() {
         setSettings(loadedSettings);
         setRepoStatus(status);
         setWorkStates(states);
+
+        if (!startupFetchRanRef.current) {
+          startupFetchRanRef.current = true;
+          void (async () => {
+            setFetchingIssues(true);
+            setLogs((prev) => [
+              ...prev.slice(-800),
+              {
+                stream: 'system' as const,
+                text: '--- Auto-fetching connector requests on launch ---\n',
+                timestamp: new Date().toISOString(),
+              },
+            ]);
+            try {
+              const list = await window.studioApi.fetchConnectorIssues();
+              setIssues(list);
+              setLogs((prev) => [
+                ...prev.slice(-800),
+                {
+                  stream: 'system' as const,
+                  text: `[OK] Loaded ${list.length} open connector request issue(s) on launch.\n`,
+                  timestamp: new Date().toISOString(),
+                },
+              ]);
+            } catch (fetchErr: unknown) {
+              showToast('error', `Startup issue fetch failed: ${(fetchErr as Error).message}`);
+            } finally {
+              setFetchingIssues(false);
+            }
+          })();
+        }
+
+        if (status.exists && !startupSyncRanRef.current) {
+          startupSyncRanRef.current = true;
+          setSyncingRepo(true);
+          setLogs((prev) => [
+            ...prev.slice(-800),
+            {
+              stream: 'system',
+              text: '--- Auto-Syncing Repo on Launch ---\n',
+              timestamp: new Date().toISOString(),
+            },
+          ]);
+          try {
+            const syncRes = await window.studioApi.syncRepo(true);
+            setRepoStatus(syncRes.status);
+            setLogs((prev) => [
+              ...prev.slice(-800),
+              ...syncRes.log.map((line) => ({
+                stream: 'system' as const,
+                text: `${line}\n`,
+                timestamp: new Date().toISOString(),
+              })),
+              {
+                stream: 'system' as const,
+                text: '[OK] Repository synced on launch.\n',
+                timestamp: new Date().toISOString(),
+              },
+            ]);
+          } catch (syncErr: unknown) {
+            showToast('error', `Auto-sync failed: ${(syncErr as Error).message}`);
+          } finally {
+            setSyncingRepo(false);
+          }
+        }
       } catch (err: unknown) {
         showToast('error', (err as Error).message);
       }
@@ -165,12 +235,50 @@ export default function App() {
     };
   }, [targetUrl, repoStatus?.exists]);
 
+  const loadPrFeedbackForIssue = useCallback(
+    async (issueNumber: number, prNumber: number) => {
+      setLoadingPrFeedback(true);
+      try {
+        const fb = await window.studioApi.fetchPrFeedback(prNumber);
+        if (selectedIssueNumRef.current !== issueNumber) return;
+        setPrFeedback(fb);
+        const failed = fb.checks.filter(
+          (c) =>
+            c.conclusion &&
+            c.conclusion !== 'success' &&
+            c.conclusion !== 'neutral' &&
+            c.conclusion !== 'skipped'
+        ).length;
+        const notes = fb.reviews.length + fb.inlineComments.length + fb.issueComments.length;
+        appendSystemLog(
+          `[PR #${prNumber}] Pulled latest GitHub status (${fb.merged ? 'merged' : fb.state}) | ${notes} review/comment(s) | ${failed} failed CI check(s)`
+        );
+      } catch (err: unknown) {
+        if (selectedIssueNumRef.current === issueNumber) {
+          appendSystemLog(`[PR #${prNumber}] Could not load PR feedback: ${(err as Error).message}`);
+        }
+      } finally {
+        if (selectedIssueNumRef.current === issueNumber) {
+          setLoadingPrFeedback(false);
+        }
+      }
+    },
+    [appendSystemLog]
+  );
+
   const handleSelectIssue = (issue: ConnectorIssue) => {
     selectedIssueNumRef.current = issue.number;
     setSelectedIssue(issue);
     setTargetUrl(issue.extractedUrl || '');
     setApplied(null);
     setLastCapture(null);
+    setPrFeedback(null);
+    setLoadingPrFeedback(false);
+
+    const existingWork = workStates[issue.number];
+    if (existingWork?.prNumber) {
+      void loadPrFeedbackForIssue(issue.number, existingWork.prNumber);
+    }
 
     if (workStates[issue.number]) {
       void (async () => {
@@ -332,6 +440,7 @@ export default function App() {
         capture: freshCapture,
         liveTest: params.liveTest,
         userHint: params.userHint,
+        prFeedback: includePrFeedbackInAi ? prFeedback : null,
         connectorRelPath: applied.connectorRelPath,
         branchName: applied.branchName,
         mode: applied.mode,
@@ -515,51 +624,26 @@ export default function App() {
         committedCount={committedStates.length}
         onSyncRepo={handleSyncRepo}
         onFetchIssues={handleFetchIssues}
+        toast={toast}
+        onDismissToast={() => setToast(null)}
         onOpenSettings={() => setSettingsOpen(true)}
         onOpenPrModal={() => setPrModalOpen(true)}
       />
 
-      {toast && (
-        <div
-          className={`px-4 py-2 text-xs flex items-center justify-between gap-3 border-b ${
-            toast.kind === 'error'
-              ? 'bg-rose-950/90 border-rose-800 text-rose-200'
-              : 'bg-indigo-950/90 border-indigo-800 text-indigo-200'
-          }`}
-        >
-          <span className="select-text break-all">{toast.text}</span>
-          <div className="flex items-center gap-2 shrink-0">
-            {toast.kind === 'error' && (
-              <button
-                onClick={async () => {
-                  await navigator.clipboard.writeText(toast.text);
-                  setCopiedToast(true);
-                  setTimeout(() => setCopiedToast(false), 2000);
-                }}
-                className="px-2 py-0.5 rounded bg-rose-900 hover:bg-rose-800 border border-rose-700 text-[11px] text-rose-100"
-              >
-                {copiedToast ? 'Copied' : 'Copy Error'}
-              </button>
-            )}
-            <button
-              onClick={() => setToast(null)}
-              className="text-[11px] opacity-75 hover:opacity-100"
-            >
-              Dismiss
-            </button>
-          </div>
-        </div>
-      )}
-
       <main className="flex-1 flex min-h-0 overflow-hidden">
-        <IssueQueue
+        <div
+          data-layout="left-center-stack"
+          className="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden"
+        >
+          <div className="flex-1 flex min-h-0 overflow-hidden">
+            <IssueQueue
           issues={issues}
           selectedIssue={selectedIssue}
           workStates={workStates}
           onSelectIssue={handleSelectIssue}
         />
 
-        <WebviewPane
+            <WebviewPane
           selectedIssue={selectedIssue}
           targetUrl={targetUrl}
           onUrlChange={setTargetUrl}
@@ -570,6 +654,15 @@ export default function App() {
           onAnalyze={handleAnalyzeAndGenerate}
           onWebviewIdChange={setActiveWebviewId}
         />
+          </div>
+
+          <TerminalDrawer
+        open={terminalOpen}
+        logs={logs}
+        onToggle={() => setTerminalOpen((o) => !o)}
+        onClear={() => setLogs([])}
+      />
+        </div>
 
         <CodeDiffPanel
           applied={applied}
@@ -579,6 +672,16 @@ export default function App() {
           committing={committing}
           retryingGemini={analyzing}
           diagnosing={diagnosing}
+          prFeedback={prFeedback}
+          loadingPrFeedback={loadingPrFeedback}
+          includePrFeedbackInAi={includePrFeedbackInAi}
+          onToggleIncludePrFeedback={setIncludePrFeedbackInAi}
+          onRefreshPrFeedback={() => {
+            const prNum = selectedIssue ? workStates[selectedIssue.number]?.prNumber : undefined;
+            if (selectedIssue && prNum) {
+              void loadPrFeedbackForIssue(selectedIssue.number, prNum);
+            }
+          }}
           onSaveEdits={handleSaveConnectorEdits}
           onRetryWithGemini={handleRetryWithGemini}
           onDiagnoseAndFix={handleDiagnoseAndFix}
@@ -588,13 +691,6 @@ export default function App() {
           onCommitFix={handleCommitFix}
         />
       </main>
-
-      <TerminalDrawer
-        open={terminalOpen}
-        logs={logs}
-        onToggle={() => setTerminalOpen((o) => !o)}
-        onClear={() => setLogs([])}
-      />
 
       <SettingsModal
         open={settingsOpen}

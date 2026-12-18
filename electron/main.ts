@@ -51,7 +51,9 @@ import {
   ensureUserFork,
   fetchConnectorRequestIssues,
   openPullRequest,
+  fetchPullRequestFeedback,
 } from './services/githubService';
+import { abortActiveGeminiRequest, setGeminiLogSink } from './services/geminiStreamHelper';
 import { getSettings, getWorkStates, saveSettings, upsertWorkState } from './services/store';
 
 let mainWindow: BrowserWindow | null = null;
@@ -146,6 +148,10 @@ function sendBuildLog(event: BuildLogEvent): void {
 }
 
 function registerIpcHandlers(): void {
+  setGeminiLogSink((stream, text) => {
+    sendBuildLog({ stream, text, timestamp: new Date().toISOString() });
+  });
+  ipcMain.handle('ai:cancel', () => abortActiveGeminiRequest());
   ipcMain.handle('settings:get', () => getSettings());
   ipcMain.handle('settings:save', (_e, next: AppSettings) => saveSettings(next));
 
@@ -189,6 +195,11 @@ function registerIpcHandlers(): void {
   ipcMain.handle('github:fetchIssues', async () => {
     const { githubToken } = getSettings();
     return fetchConnectorRequestIssues(githubToken);
+  });
+
+  ipcMain.handle('github:fetchPrFeedback', async (_e, prNumber: number) => {
+    const { githubToken } = getSettings();
+    return fetchPullRequestFeedback(githubToken, prNumber);
   });
 
   ipcMain.handle('dom:capture', async (_e, webContentsId: number) => {
