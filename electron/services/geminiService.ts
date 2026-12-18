@@ -215,17 +215,14 @@ export async function diagnoseAndFixConnectorWithGemini(params: {
             (input.prFeedback.merged ? ' (merged)' : '') +
             (input.prFeedback.mergeableState ? ' | mergeable: ' + input.prFeedback.mergeableState : ''),
           ...(input.prFeedback.checks.filter(
-            (c) => c.conclusion && c.conclusion !== 'success' && c.conclusion !== 'neutral' && c.conclusion !== 'skipped'
+            (c) => c.conclusion && c.conclusion !== 'success' && c.conclusion !== 'neutral' && c.conclusion !== 'skipped' && !/verify (category|version) label/i.test(c.name)
           ).length > 0
             ? [
                 '### Failing CI Checks:',
                 ...input.prFeedback.checks
                   .filter(
                     (c) =>
-                      c.conclusion &&
-                      c.conclusion !== 'success' &&
-                      c.conclusion !== 'neutral' &&
-                      c.conclusion !== 'skipped'
+                      c.conclusion && c.conclusion !== 'success' && c.conclusion !== 'neutral' && c.conclusion !== 'skipped' && !/verify (category|version) label/i.test(c.name)
                   )
                   .map(
                     (c) =>

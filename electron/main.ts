@@ -33,6 +33,7 @@ import {
 } from './services/repoPatternMinerService';
 import {
   cloneOrSyncRepo,
+  formatCommitAndPushBranch,
   createOrCheckoutFeatureBranch,
   detectDefaultBranch,
   formatConnectorFiles,
@@ -52,6 +53,8 @@ import {
   fetchConnectorRequestIssues,
   openPullRequest,
   fetchPullRequestFeedback,
+  applyRequiredPrLabels,
+  inferRequiredPrLabels,
 } from './services/githubService';
 import { abortActiveGeminiRequest, setGeminiLogSink } from './services/geminiStreamHelper';
 import { getSettings, getWorkStates, saveSettings, upsertWorkState } from './services/store';
@@ -201,6 +204,178 @@ function registerIpcHandlers(): void {
     const { githubToken } = getSettings();
     return fetchPullRequestFeedback(githubToken, prNumber);
   });
+
+  ipcMain.handle(
+    'git:pushPrUpdate',
+    async (
+      _e,
+      params: {
+        issueNumber: number;
+        branchName: string;
+        connectorRelPath: string;
+        label: string;
+        prNumber: number;
+      }
+    ) => {
+      const { repoDir, githubToken } = getSettings();
+      if (!githubToken.trim()) {
+        throw new Error('GitHub PAT is required to push updates to your PR.');
+      }
+
+      const status = await getRepoStatus(repoDir);
+      if (!status.exists) {
+        throw new Error('Local web-scrobbler repository is not cloned.');
+      }
+
+      if (status.currentBranch !== params.branchName) {
+        if (!status.isClean) {
+          throw new Error(
+            `Cannot switch to "${params.branchName}" while "${status.currentBranch}" has uncommitted changes.`
+          );
+        }
+        await runGit(['checkout', params.branchName], repoDir);
+      }
+
+      // Format only files that exist & are relevant
+      const candidates = [params.connectorRelPath];
+      const { stdout: coreDirty } = await runGit(
+        ['status', '--porcelain', '--', 'src/core/connectors.ts'],
+        repoDir
+      );
+      if (coreDirty.trim()) {
+        candidates.push('src/core/connectors.ts');
+      }
+
+      await formatConnectorFiles(repoDir, candidates);
+
+      // Commit any uncommitted edits/formatting changes
+      let newCommitSha: string | undefined;
+      const { stdout: porcelain } = await runGit(['status', '--porcelain'], repoDir);
+      if (porcelain.trim()) {
+        const filesToStage: string[] = [];
+        const { stdout: connDirty } = await runGit(
+          ['status', '--porcelain', '--', params.connectorRelPath],
+          repoDir
+        );
+        if (connDirty.trim()) filesToStage.push(params.connectorRelPath);
+        const { stdout: regDirty } = await runGit(
+          ['status', '--porcelain', '--', 'src/core/connectors.ts'],
+          repoDir
+        );
+        if (regDirty.trim()) filesToStage.push('src/core/connectors.ts');
+
+        if (filesToStage.length > 0) {
+          await runGit(['add', ...filesToStage], repoDir);
+          await runGit(
+            ['commit', '-m', `Update ${params.label} connector (PR #${params.prNumber})`],
+            repoDir
+          );
+          const { stdout: sha } = await runGit(['rev-parse', '--short', 'HEAD'], repoDir);
+          newCommitSha = sha.trim();
+        }
+      }
+
+      // Check if local branch is ahead of remote (either from the new commit or earlier local commits)
+      let aheadCount = 0;
+      try {
+        const { stdout: countStr } = await runGit(
+          ['rev-list', '--count', `origin/${params.branchName}..HEAD`],
+          repoDir
+        );
+        aheadCount = parseInt(countStr.trim(), 10) || 0;
+      } catch {
+        aheadCount = 1;
+      }
+
+      if (!newCommitSha && aheadCount === 0) {
+        const msg = `PR #${params.prNumber} (${params.branchName}) is already up to date on GitHub.`;
+        sendBuildLog({
+          stream: 'system',
+          text: `[PR Update] ${msg}\n`,
+          timestamp: new Date().toISOString(),
+        });
+        return { pushed: false, message: msg };
+      }
+
+      const fork = await ensureUserFork(githubToken, false);
+      await pushBranchToFork({
+        repoDir,
+        githubToken,
+        forkOwner: fork.forkOwner,
+        branchName: params.branchName,
+      });
+      await runGit(
+        ['update-ref', `refs/remotes/origin/${params.branchName}`, 'HEAD'],
+        repoDir
+      ).catch(() => {});
+
+      const existing = getWorkStates()[params.issueNumber];
+      if (existing && newCommitSha) {
+        upsertWorkState({ ...existing, commitSha: newCommitSha });
+      }
+
+      const msg = `Pushed update${newCommitSha ? ` (${newCommitSha})` : ''} to PR #${params.prNumber} (${params.branchName}) — GitHub CI will re-run automatically.`;
+      sendBuildLog({
+        stream: 'system',
+        text: `[OK] ${msg}\n`,
+        timestamp: new Date().toISOString(),
+      });
+      return { pushed: true, commitSha: newCommitSha, message: msg };
+    }
+  );
+
+  ipcMain.handle(
+    'git:fixPrFormatting',
+    async (_e, params: { branchName: string; connectorRelPath: string }) => {
+      const { repoDir, githubToken } = getSettings();
+      if (!githubToken.trim()) {
+        throw new Error('GitHub PAT is required to push formatting fixes.');
+      }
+      sendBuildLog({
+        stream: 'system',
+        text: `[Prettier Fix] Running Prettier --write & --check on ${params.branchName}...\n`,
+        timestamp: new Date().toISOString(),
+      });
+      const fork = await ensureUserFork(githubToken, false);
+      const res = await formatCommitAndPushBranch({
+        repoDir,
+        githubToken,
+        forkOwner: fork.forkOwner,
+        branchName: params.branchName,
+        connectorRelPath: params.connectorRelPath,
+      });
+      sendBuildLog({
+        stream: 'system',
+        text: (res.pushed ? '[OK] ' : '[Prettier Fix] ') + res.message + '\n',
+        timestamp: new Date().toISOString(),
+      });
+      return res;
+    }
+  );
+
+  ipcMain.handle(
+    'github:applyPrLabels',
+    async (
+      _e,
+      params: {
+        prNumber: number;
+        categoryLabel: 'new-feature' | 'core-fix' | 'new-connector' | 'fixed-connector' | 'updated' | 'maintenance';
+        versionLabel: 'major-change' | 'minor-change' | 'patch-change';
+      }
+    ) => {
+      const { githubToken } = getSettings();
+      const res = await applyRequiredPrLabels(githubToken, params.prNumber, {
+        categoryLabel: params.categoryLabel,
+        versionLabel: params.versionLabel,
+      });
+      sendBuildLog({
+        stream: 'system',
+        text: (res.applied ? '[OK] ' : '[PR Labels] ') + res.message + '\n',
+        timestamp: new Date().toISOString(),
+      });
+      return res;
+    }
+  );
 
   ipcMain.handle('dom:capture', async (_e, webContentsId: number) => {
     const { repoDir } = getSettings();
@@ -757,6 +932,22 @@ function registerIpcHandlers(): void {
       body: input.body,
       mode: input.mode,
     });
+
+    try {
+      const requiredLabels = inferRequiredPrLabels(input.branchName, input.title);
+      const labelRes = await applyRequiredPrLabels(githubToken, pr.prNumber, requiredLabels);
+      sendBuildLog({
+        stream: 'system',
+        text: (labelRes.applied ? '[OK] ' : '[PR Labels] ') + labelRes.message + '\n',
+        timestamp: new Date().toISOString(),
+      });
+    } catch (labelErr: unknown) {
+      sendBuildLog({
+        stream: 'system',
+        text: `[PR Labels] Could not apply labels to PR #${pr.prNumber}: ${(labelErr as Error).message}\n`,
+        timestamp: new Date().toISOString(),
+      });
+    }
 
     const existing = getWorkStates()[input.issueNumber];
     if (existing) {

@@ -1,4 +1,4 @@
-import type { ConnectorIssue, CreatePrResult , PrFeedbackSummary } from '../../shared/types';
+import type { ConnectorIssue, CreatePrResult , PrFeedbackSummary, PrCategoryLabel, PrVersionLabel, ApplyPrLabelsResult } from '../../shared/types';
 
 const UPSTREAM_OWNER = 'web-scrobbler';
 const UPSTREAM_REPO = 'web-scrobbler';
@@ -284,6 +284,7 @@ export async function fetchPullRequestFeedback(
     html_url: string;
     updated_at: string;
     head?: { sha?: string };
+    labels?: Array<{ name?: string }>;
   };
 
   const headSha = pr.head?.sha || '';
@@ -392,11 +393,96 @@ export async function fetchPullRequestFeedback(
     mergeableState: pr.mergeable_state ?? null,
     htmlUrl: pr.html_url,
     headSha,
+    labels: (pr.labels || []).map((l) => l.name || '').filter(Boolean),
     updatedAt: pr.updated_at,
     fetchedAt: new Date().toISOString(),
     checks,
     reviews,
     inlineComments,
     issueComments,
+  };
+}
+
+const ALL_CATEGORY_LABELS = new Set<string>([
+  'new-feature',
+  'core-fix',
+  'new-connector',
+  'fixed-connector',
+  'updated',
+  'maintenance',
+]);
+
+const ALL_VERSION_LABELS = new Set<string>([
+  'major-change',
+  'minor-change',
+  'patch-change',
+]);
+
+export function inferRequiredPrLabels(
+  branchName: string,
+  title: string
+): { categoryLabel: PrCategoryLabel; versionLabel: PrVersionLabel } {
+  const isUpdate =
+    /^fix\//i.test(branchName) || /^(update|fix)\b/i.test(title.trim());
+  if (isUpdate) {
+    return { categoryLabel: 'fixed-connector', versionLabel: 'patch-change' };
+  }
+  return { categoryLabel: 'new-connector', versionLabel: 'minor-change' };
+}
+
+export async function applyRequiredPrLabels(
+  token: string,
+  prNumber: number,
+  params: { categoryLabel: PrCategoryLabel; versionLabel: PrVersionLabel }
+): Promise<ApplyPrLabelsResult> {
+  const headers = buildHeaders(token);
+  const url = `${API_BASE}/repos/${UPSTREAM_OWNER}/${UPSTREAM_REPO}/issues/${prNumber}/labels`;
+
+  // Preserve any unrelated labels while guaranteeing strictly 1 category + 1 version label
+  let otherLabels: string[] = [];
+  try {
+    const getRes = await fetch(url, { headers });
+    if (getRes.ok) {
+      const existing = (await getRes.json()) as Array<{ name?: string }>;
+      otherLabels = existing
+        .map((l) => l.name || '')
+        .filter((name) => name && !ALL_CATEGORY_LABELS.has(name) && !ALL_VERSION_LABELS.has(name));
+    }
+  } catch {
+    // proceed with target labels
+  }
+
+  const finalLabels = Array.from(
+    new Set([...otherLabels, params.categoryLabel, params.versionLabel])
+  );
+
+  const putRes = await fetch(url, {
+    method: 'PUT',
+    headers: {
+      ...headers,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ labels: finalLabels }),
+  });
+
+  if (putRes.status === 403 || putRes.status === 404) {
+    return {
+      applied: false,
+      permissionDenied: true,
+      labels: finalLabels,
+      message:
+        `GitHub returned ${putRes.status} (only web-scrobbler maintainers with Triage/Write access can set PR labels). ` +
+        `A maintainer will apply "${params.categoryLabel}" + "${params.versionLabel}" during review.`,
+    };
+  }
+
+  if (!putRes.ok) {
+    throw new Error(`Failed to set PR #${prNumber} labels (${putRes.status}): ${await putRes.text()}`);
+  }
+
+  return {
+    applied: true,
+    labels: finalLabels,
+    message: `Applied required labels to PR #${prNumber}: ${params.categoryLabel}, ${params.versionLabel}`,
   };
 }

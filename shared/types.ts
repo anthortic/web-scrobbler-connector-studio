@@ -234,6 +234,23 @@ export interface PrIssueComment {
   createdAt: string;
 }
 
+export type PrCategoryLabel =
+  | 'new-feature'
+  | 'core-fix'
+  | 'new-connector'
+  | 'fixed-connector'
+  | 'updated'
+  | 'maintenance';
+
+export type PrVersionLabel = 'major-change' | 'minor-change' | 'patch-change';
+
+export interface ApplyPrLabelsResult {
+  applied: boolean;
+  permissionDenied?: boolean;
+  labels: string[];
+  message: string;
+}
+
 export interface PrFeedbackSummary {
   prNumber: number;
   title: string;
@@ -243,6 +260,7 @@ export interface PrFeedbackSummary {
   mergeableState: string | null;
   htmlUrl: string;
   headSha: string;
+  labels?: string[];
   updatedAt: string;
   fetchedAt: string;
   checks: PrCheckRun[];
@@ -277,6 +295,22 @@ export interface StudioApi {
   diagnoseAndFixConnector: (input: DiagnoseAndFixInput) => Promise<AppliedConnectorResult>;
   cancelAiRequest: () => Promise<boolean>;
   fetchPrFeedback: (prNumber: number) => Promise<PrFeedbackSummary>;
+  applyPrLabels: (params: {
+    prNumber: number;
+    categoryLabel: PrCategoryLabel;
+    versionLabel: PrVersionLabel;
+  }) => Promise<ApplyPrLabelsResult>;
+  fixPrFormatting: (params: {
+    branchName: string;
+    connectorRelPath: string;
+  }) => Promise<{ pushed: boolean; message: string }>;
+  pushPrUpdate: (params: {
+    issueNumber: number;
+    branchName: string;
+    connectorRelPath: string;
+    label: string;
+    prNumber: number;
+  }) => Promise<{ pushed: boolean; commitSha?: string; message: string }>;
   detectExistingConnector: (url: string) => Promise<ExistingConnectorInfo | null>;
   loadExistingConnector: (issueNumber: number) => Promise<AppliedConnectorResult | null>;
   revertConnectorFile: (connectorRelPath: string) => Promise<{

@@ -32,10 +32,13 @@ async function ensureRepoNodeModules(repoDir: string): Promise<void> {
 }
 
 export async function formatConnectorFiles(repoDir: string, files: string[]): Promise<void> {
-  const uniqueFiles = Array.from(new Set(files.filter(Boolean)));
-  if (uniqueFiles.length === 0) return;
-
-  await ensureRepoNodeModules(repoDir);
+  const existingFiles: string[] = [];
+  for (const rel of files) {
+    if (await pathExists(path.join(repoDir, rel))) {
+      existingFiles.push(rel);
+    }
+  }
+  if (existingFiles.length === 0) return;
 
   const opts = {
     cwd: repoDir,
@@ -43,20 +46,121 @@ export async function formatConnectorFiles(repoDir: string, files: string[]): Pr
     maxBuffer: 10 * 1024 * 1024,
   };
 
+  const localPrettier = path.join(
+    repoDir,
+    'node_modules',
+    '.bin',
+    process.platform === 'win32' ? 'prettier.cmd' : 'prettier'
+  );
+  const localEslint = path.join(
+    repoDir,
+    'node_modules',
+    '.bin',
+    process.platform === 'win32' ? 'eslint.cmd' : 'eslint'
+  );
+
+  const hasLocalPrettier = await pathExists(localPrettier);
+  const hasLocalEslint = await pathExists(localEslint);
+
+  const runPrettier = async (mode: '--write' | '--check') => {
+    if (hasLocalPrettier) {
+      await execFileAsync(localPrettier, [mode, ...existingFiles], opts);
+    } else {
+      await execFileAsync('npx', ['--yes', 'prettier', mode, ...existingFiles], opts);
+    }
+  };
+
+  // 1. Format with Prettier (repo's exact Prettier if installed, else npx fallback)
+  await runPrettier('--write');
+
+  // 2. Run ESLint autofix if available, then re-run Prettier so formatting stays canonical
+  if (hasLocalEslint) {
+    try {
+      await execFileAsync(localEslint, ['--fix', ...existingFiles], opts);
+      await runPrettier('--write');
+    } catch {
+      // Non-fatal here; pre-commit / CI lint will surface unfixable ESLint issues
+    }
+  }
+
+  // 3. Hard verification gate: guarantee prettier --check passes before committing
   try {
-    await execFileAsync('npx', ['--no-install', 'prettier', '--write', ...uniqueFiles], opts);
+    await runPrettier('--check');
   } catch (err: unknown) {
     const e = err as { stderr?: string; stdout?: string; message?: string };
     throw new Error(
-      sanitizeError(`Prettier formatting failed: ${e.stderr || e.stdout || e.message || String(err)}`)
+      'Prettier check still failed after formatting: ' +
+        sanitizeError(e.stderr || e.stdout || e.message || String(err))
     );
   }
+}
 
-  try {
-    await execFileAsync('npx', ['--no-install', 'eslint', '--fix', ...uniqueFiles], opts);
-  } catch {
-    // Remaining ESLint issues will be caught explicitly by runLocalCiPreflight before commit
+export async function formatCommitAndPushBranch(params: {
+  repoDir: string;
+  githubToken: string;
+  forkOwner: string;
+  branchName: string;
+  connectorRelPath: string;
+}): Promise<{ pushed: boolean; message: string }> {
+  const status = await getRepoStatus(params.repoDir);
+  if (!status.exists) {
+    throw new Error('Local web-scrobbler repository is not cloned.');
   }
+
+  if (status.currentBranch !== params.branchName) {
+    if (!status.isClean) {
+      throw new Error(
+        `Cannot switch to "${params.branchName}" while "${status.currentBranch}" has uncommitted changes. Commit or discard them first.`
+      );
+    }
+    await runGit(['checkout', params.branchName], params.repoDir);
+  }
+
+  await formatConnectorFiles(params.repoDir, [
+    params.connectorRelPath,
+    'src/core/connectors.ts',
+  ]);
+
+  const { stdout: porcelain } = await runGit(['status', '--porcelain'], params.repoDir);
+  if (!porcelain.trim()) {
+    return {
+      pushed: false,
+      message: 'Files already pass Prettier formatting — no new commit needed.',
+    };
+  }
+
+  const filesToAdd: string[] = [];
+  if (await pathExists(path.join(params.repoDir, params.connectorRelPath))) {
+    filesToAdd.push(params.connectorRelPath);
+  }
+  const { stdout: coreDiff } = await runGit(
+    ['status', '--porcelain', '--', 'src/core/connectors.ts'],
+    params.repoDir
+  );
+  if (coreDiff.trim()) {
+    filesToAdd.push('src/core/connectors.ts');
+  }
+
+  if (filesToAdd.length === 0) {
+    return {
+      pushed: false,
+      message: 'No connector or registry formatting changes to commit.',
+    };
+  }
+
+  await runGit(['add', ...filesToAdd], params.repoDir);
+  await runGit(['commit', '-m', 'Apply Prettier formatting'], params.repoDir);
+  await pushBranchToFork({
+    repoDir: params.repoDir,
+    githubToken: params.githubToken,
+    forkOwner: params.forkOwner,
+    branchName: params.branchName,
+  });
+
+  return {
+    pushed: true,
+    message: `Formatted, committed, and pushed to ${params.branchName} — GitHub CI will re-run automatically.`,
+  };
 }
 
 async function runLocalCiPreflight(repoDir: string, filesToCheck: string[]): Promise<void> {
